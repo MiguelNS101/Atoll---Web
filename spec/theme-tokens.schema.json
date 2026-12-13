@@ -1,0 +1,274 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atoll.app/spec/theme-tokens.schema.json",
+  "title": "AtollThemePack",
+  "description": "Strict theme token contract shared across Atoll PC Extension and Android App.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "id",
+    "displayName",
+    "shortCode",
+    "mode",
+    "colors",
+    "islandPalette",
+    "typography",
+    "shape",
+    "surface",
+    "density",
+    "chrome"
+  ],
+  "$defs": {
+    "HexColor": {
+      "type": "string",
+      "pattern": "^#[0-9A-Fa-f]{6}$",
+      "description": "6-digit hexadecimal RGB color (#RRGGBB)."
+    }
+  },
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9]+(?:_[a-z0-9]+)*$"
+    },
+    "displayName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "shortCode": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 12
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["light", "dark"]
+    },
+    "colors": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "background",
+        "surface",
+        "surfaceElevated",
+        "primary",
+        "onPrimary",
+        "secondary",
+        "tertiary",
+        "error",
+        "textPrimary",
+        "textMuted",
+        "border",
+        "borderFocus"
+      ],
+      "properties": {
+        "background": { "$ref": "#/$defs/HexColor" },
+        "surface": { "$ref": "#/$defs/HexColor" },
+        "surfaceElevated": { "$ref": "#/$defs/HexColor" },
+        "primary": { "$ref": "#/$defs/HexColor" },
+        "onPrimary": { "$ref": "#/$defs/HexColor" },
+        "secondary": { "$ref": "#/$defs/HexColor" },
+        "tertiary": { "$ref": "#/$defs/HexColor" },
+        "error": { "$ref": "#/$defs/HexColor" },
+        "textPrimary": { "$ref": "#/$defs/HexColor" },
+        "textMuted": { "$ref": "#/$defs/HexColor" },
+        "border": { "$ref": "#/$defs/HexColor" },
+        "borderFocus": { "$ref": "#/$defs/HexColor" }
+      }
+    },
+    "islandPalette": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "blue",
+        "purple",
+        "green",
+        "orange",
+        "red",
+        "cyan",
+        "pink",
+        "yellow"
+      ],
+      "properties": {
+        "blue": { "$ref": "#/$defs/HexColor" },
+        "purple": { "$ref": "#/$defs/HexColor" },
+        "green": { "$ref": "#/$defs/HexColor" },
+        "orange": { "$ref": "#/$defs/HexColor" },
+        "red": { "$ref": "#/$defs/HexColor" },
+        "cyan": { "$ref": "#/$defs/HexColor" },
+        "pink": { "$ref": "#/$defs/HexColor" },
+        "yellow": { "$ref": "#/$defs/HexColor" }
+      }
+    },
+    "typography": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "family",
+        "fontStackWeb",
+        "fontKeyAndroid",
+        "baseSizePx",
+        "headingWeight",
+        "uppercaseLabels"
+      ],
+      "properties": {
+        "family": {
+          "type": "string",
+          "enum": ["sans", "mono"]
+        },
+        "fontStackWeb": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fontKeyAndroid": {
+          "type": "string",
+          "enum": ["system_sans", "jetbrains_mono"]
+        },
+        "baseSizePx": {
+          "type": "integer",
+          "minimum": 12,
+          "maximum": 16
+        },
+        "headingWeight": {
+          "type": "integer",
+          "enum": [500, 600, 700]
+        },
+        "uppercaseLabels": {
+          "type": "boolean"
+        }
+      }
+    },
+    "shape": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cardRadiusDp",
+        "buttonRadiusDp",
+        "chipRadiusDp",
+        "inputRadiusDp",
+        "widgetOuterRadiusPx",
+        "widgetInnerRadiusPx"
+      ],
+      "properties": {
+        "cardRadiusDp": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999
+        },
+        "buttonRadiusDp": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999
+        },
+        "chipRadiusDp": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999
+        },
+        "inputRadiusDp": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999
+        },
+        "widgetOuterRadiusPx": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999
+        },
+        "widgetInnerRadiusPx": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999
+        }
+      }
+    },
+    "surface": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["style", "borderWidthDp", "elevationDp"],
+      "properties": {
+        "style": {
+          "type": "string",
+          "enum": ["elevated", "outlined"]
+        },
+        "borderWidthDp": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 4
+        },
+        "elevationDp": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 24
+        }
+      }
+    },
+    "density": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "preset",
+        "cardPaddingDp",
+        "listGapDp",
+        "itemMinHeightDp"
+      ],
+      "properties": {
+        "preset": {
+          "type": "string",
+          "enum": ["comfortable", "compact"]
+        },
+        "cardPaddingDp": {
+          "type": "integer",
+          "minimum": 4,
+          "maximum": 32
+        },
+        "listGapDp": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 24
+        },
+        "itemMinHeightDp": {
+          "type": "integer",
+          "minimum": 28,
+          "maximum": 72
+        }
+      }
+    },
+    "chrome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "terminalChrome",
+        "commandPrefix",
+        "statusPrefix",
+        "searchPlaceholder",
+        "blinkCursor"
+      ],
+      "properties": {
+        "terminalChrome": {
+          "type": "boolean"
+        },
+        "commandPrefix": {
+          "type": "string"
+        },
+        "statusPrefix": {
+          "type": "string"
+        },
+        "searchPlaceholder": {
+          "type": "string",
+          "minLength": 1
+        },
+        "blinkCursor": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

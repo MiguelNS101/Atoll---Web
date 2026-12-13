@@ -1,0 +1,192 @@
+name: Atoll Web Extension Release
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths-ignore:
+      - '**/*.md'
+      - '.gitignore'
+      - 'backend-templates/**'
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Incremento SemVer para a release'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: write
+
+concurrency:
+  group: extension-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Validate, Package & Release Web Extension
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install root and extension dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci || npm install
+          else
+            npm install
+          fi
+
+          if [ -f extension/package-lock.json ]; then
+            npm --prefix extension ci || npm --prefix extension install
+          else
+            npm --prefix extension install
+          fi
+
+      - name: Compute next SemVer version
+        id: semver
+        env:
+          INPUT_BUMP: ${{ inputs.bump || 'auto' }}
+        run: |
+          set -euo pipefail
+          LATEST_TAG=$(git describe --tags --abbrev=0 --match "v*.*.*" 2>/dev/null || echo "v0.0.0")
+          BASE_VERSION="${LATEST_TAG#v}"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE_VERSION"
+
+          MAJOR=${MAJOR:-0}
+          MINOR=${MINOR:-0}
+          PATCH=${PATCH:-0}
+
+          BUMP="$INPUT_BUMP"
+          if [ "$BUMP" = "auto" ]; then
+            COMMIT_MSG=$(git log -1 --pretty=%B)
+            if echo "$COMMIT_MSG" | grep -Eiq '(#major|BREAKING CHANGE)'; then
+              BUMP="major"
+            elif echo "$COMMIT_MSG" | grep -Eiq '(#minor|^feat(\(.+\))?:)'; then
+              BUMP="minor"
+            else
+              BUMP="patch"
+            fi
+          fi
+
+          case "$BUMP" in
+            major)
+              MAJOR=$((MAJOR + 1))
+              MINOR=0
+              PATCH=0
+              ;;
+            minor)
+              MINOR=$((MINOR + 1))
+              PATCH=0
+              ;;
+            patch)
+              PATCH=$((PATCH + 1))
+              ;;
+            *)
+              echo "Tipo de bump inválido: $BUMP" >&2
+              exit 1
+              ;;
+          esac
+
+          VERSION="${MAJOR}.${MINOR}.${PATCH}"
+          TAG="v${VERSION}"
+          echo "Última tag: ${LATEST_TAG} | Bump: ${BUMP} | Nova versão: ${TAG}"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
+
+      - name: Run quality gate (spec, typecheck, Vitest, WXT & Web Preview builds)
+        run: ATOLL_VERSION="$VERSION" npm run check:web
+
+      - name: Package Chromium, Firefox, and Web Preview zips
+        run: |
+          set -euo pipefail
+          rm -f extension/.output/*.zip
+          ATOLL_VERSION="$VERSION" npm --prefix extension run zip
+          ATOLL_VERSION="$VERSION" npm --prefix extension run zip:firefox
+
+          rm -rf release-assets
+          mkdir -p release-assets
+
+          CHROMIUM_ZIP=$(find extension/.output -maxdepth 1 -type f -name '*-chrome.zip' | head -n 1)
+          FIREFOX_ZIP=$(find extension/.output -maxdepth 1 -type f -name '*-firefox.zip' ! -name '*-sources.zip' | head -n 1)
+
+          if [ -z "$CHROMIUM_ZIP" ] || [ ! -f "$CHROMIUM_ZIP" ]; then
+            echo "Erro: pacote Chromium (*-chrome.zip) não encontrado em extension/.output/" >&2
+            ls -la extension/.output/
+            exit 1
+          fi
+
+          if [ -z "$FIREFOX_ZIP" ] || [ ! -f "$FIREFOX_ZIP" ]; then
+            echo "Erro: pacote Firefox (*-firefox.zip) não encontrado em extension/.output/" >&2
+            ls -la extension/.output/
+            exit 1
+          fi
+
+          if [ ! -d extension/.output/web-preview ]; then
+            echo "Erro: build Web Preview não encontrado em extension/.output/web-preview/" >&2
+            exit 1
+          fi
+
+          cp "$CHROMIUM_ZIP" "release-assets/Atoll-chromium-${TAG}.zip"
+          cp "$FIREFOX_ZIP" "release-assets/Atoll-firefox-${TAG}.zip"
+          (cd extension/.output/web-preview && zip -r "../../../release-assets/Atoll-web-preview-${TAG}.zip" .)
+
+          ls -lh release-assets/
+
+      - name: Upload release zip artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: atoll-web-extension-${{ env.TAG }}
+          path: release-assets/*.zip
+          retention-days: 30
+
+      - name: Ensure git tag exists
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+        run: |
+          set -euo pipefail
+          if ! git rev-parse "${TAG}" >/dev/null 2>&1; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${TAG}" -m "Release Atoll Web Extension ${TAG}"
+            git push origin "${TAG}"
+          fi
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: Atoll Web Extension ${{ env.TAG }}
+          generate_release_notes: true
+          files: release-assets/*.zip
+          body: |
+            ## Instalação Rápida — Atoll Web Extension (${{ env.TAG }})
+
+            ### Chromium (Chrome, Brave, Edge, Opera, Vivaldi)
+            1. Baixe e extraia **`Atoll-chromium-${{ env.TAG }}.zip`**.
+            2. Abra `chrome://extensions` e ative o **Modo do desenvolvedor** (canto superior direito).
+            3. Clique em **Carregar sem compactação** (*Load unpacked*) e selecione a pasta extraída.
+
+            ### Firefox (Firefox, Zen, LibreWolf)
+            1. Baixe **`Atoll-firefox-${{ env.TAG }}.zip`** (não precisa extrair).
+            2. Abra `about:debugging#/runtime/this-firefox`.
+            3. Clique em **Carregar extensão temporária…** e selecione o arquivo `.zip` (ou o `manifest.json` dentro da pasta extraída).
+
+            ### Web Preview (Standalone)
+            - Extraia **`Atoll-web-preview-${{ env.TAG }}.zip`** e abra via servidor HTTP estático local para testar a interface fora da extensão.

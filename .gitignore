@@ -1,0 +1,23 @@
+# Node / Vite / WXT
+node_modules/
+dist/
+.output/
+.wxt/
+coverage/
+*.log
+
+# Android / Gradle
+.gradle/
+build/
+local.properties
+*.keystore
+*.jks
+
+# IDEs & OS
+.idea/
+.vscode/
+.DS_Store
+
+# Environment
+.env*
+!.env.example

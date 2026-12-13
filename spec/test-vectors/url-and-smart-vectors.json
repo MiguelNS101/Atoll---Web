@@ -1,0 +1,595 @@
+{
+  "metadata": {
+    "schemaVersion": 1,
+    "description": "30 deterministic Golden Test Vectors shared between Atoll PC Extension (TypeScript/Vitest) and Android App (Kotlin/JUnit).",
+    "totalVectors": 30
+  },
+  "urlNormalization": [
+    {
+      "id": "URL-01",
+      "description": "Trim outer whitespace, add https:// when protocol is missing, and infer title from last path segment",
+      "input": {
+        "rawUrl": "   example.com/docs/getting-started_guide   "
+      },
+      "expected": {
+        "canonicalUrl": "https://example.com/docs/getting-started_guide",
+        "domain": "example.com",
+        "subdomain": "@",
+        "pathSegments": ["docs", "getting-started_guide"],
+        "inferredTitle": "Getting started guide — example.com"
+      }
+    },
+    {
+      "id": "URL-02",
+      "description": "Preserve explicit http:// scheme and lowercase protocol and hostname",
+      "input": {
+        "rawUrl": "HTTP://Example.COM/Path/Sub"
+      },
+      "expected": {
+        "canonicalUrl": "http://example.com/Path/Sub",
+        "domain": "example.com",
+        "subdomain": "@",
+        "pathSegments": ["Path", "Sub"]
+      }
+    },
+    {
+      "id": "URL-03",
+      "description": "Strip tracking query params (utm_*, fbclid, gclid, si, igshid, spm) while preserving functional params (v, page, q, tab)",
+      "input": {
+        "rawUrl": "https://example.com/search?q=atoll&utm_source=twitter&utm_medium=social&utm_campaign=launch&fbclid=abc&gclid=def&page=2&si=xyz&igshid=123&spm=a1b2&tab=all&v=99"
+      },
+      "expected": {
+        "canonicalUrl": "https://example.com/search?page=2&q=atoll&tab=all&v=99",
+        "domain": "example.com",
+        "subdomain": "@",
+        "pathSegments": ["search"]
+      }
+    },
+    {
+      "id": "URL-04",
+      "description": "Sort remaining query parameters lexicographically by [key, value]",
+      "input": {
+        "rawUrl": "https://example.com/items?z=1&a=2"
+      },
+      "expected": {
+        "canonicalUrl": "https://example.com/items?a=2&z=1",
+        "domain": "example.com",
+        "subdomain": "@",
+        "pathSegments": ["items"]
+      }
+    },
+    {
+      "id": "URL-05",
+      "description": "Remove trailing slash on non-root subpath (/docs/ -> /docs)",
+      "input": {
+        "rawUrl": "https://example.com/docs/"
+      },
+      "expected": {
+        "canonicalUrl": "https://example.com/docs",
+        "domain": "example.com",
+        "subdomain": "@",
+        "pathSegments": ["docs"]
+      }
+    },
+    {
+      "id": "URL-06",
+      "description": "Preserve root slash (/), remove empty # fragment, and infer capitalized root domain title",
+      "input": {
+        "rawUrl": "https://example.com/#"
+      },
+      "expected": {
+        "canonicalUrl": "https://example.com/",
+        "domain": "example.com",
+        "subdomain": "@",
+        "pathSegments": [],
+        "inferredTitle": "Example.com"
+      }
+    },
+    {
+      "id": "URL-07",
+      "description": "Preserve non-empty hash fragments (#section-2) while trimming subpath trailing slash",
+      "input": {
+        "rawUrl": "https://example.com/guide/#section-2"
+      },
+      "expected": {
+        "canonicalUrl": "https://example.com/guide#section-2",
+        "domain": "example.com",
+        "subdomain": "@",
+        "pathSegments": ["guide"]
+      }
+    },
+    {
+      "id": "URL-08",
+      "description": "Brazilian compound PSL domain with subdomain",
+      "input": {
+        "rawUrl": "https://docs.meusite.com.br/guia/"
+      },
+      "expected": {
+        "canonicalUrl": "https://docs.meusite.com.br/guia",
+        "domain": "meusite.com.br",
+        "subdomain": "docs",
+        "pathSegments": ["guia"]
+      }
+    },
+    {
+      "id": "URL-09",
+      "description": "Brazilian compound PSL domain stripping isolated www prefix to @",
+      "input": {
+        "rawUrl": "https://www.gov.br/pt-br"
+      },
+      "expected": {
+        "canonicalUrl": "https://www.gov.br/pt-br",
+        "domain": "gov.br",
+        "subdomain": "@",
+        "pathSegments": ["pt-br"]
+      }
+    },
+    {
+      "id": "URL-10",
+      "description": "British compound PSL domain with subdomain",
+      "input": {
+        "rawUrl": "https://shop.bbc.co.uk/items/"
+      },
+      "expected": {
+        "canonicalUrl": "https://shop.bbc.co.uk/items",
+        "domain": "bbc.co.uk",
+        "subdomain": "shop",
+        "pathSegments": ["items"]
+      }
+    },
+    {
+      "id": "URL-11",
+      "description": "Multi-level subdomain preservation",
+      "input": {
+        "rawUrl": "https://api.v2.github.com/repos"
+      },
+      "expected": {
+        "canonicalUrl": "https://api.v2.github.com/repos",
+        "domain": "github.com",
+        "subdomain": "api.v2",
+        "pathSegments": ["repos"]
+      }
+    },
+    {
+      "id": "URL-12",
+      "description": "Local IPv4 address with port keeps host as domain and subdomain as @",
+      "input": {
+        "rawUrl": "http://192.168.1.50:8080/api"
+      },
+      "expected": {
+        "canonicalUrl": "http://192.168.1.50:8080/api",
+        "domain": "192.168.1.50",
+        "subdomain": "@",
+        "pathSegments": ["api"]
+      }
+    },
+    {
+      "id": "URL-13",
+      "description": "Localhost with port defaults to https://, domain localhost, subdomain @, and capitalized title",
+      "input": {
+        "rawUrl": "localhost:3000"
+      },
+      "expected": {
+        "canonicalUrl": "https://localhost:3000/",
+        "domain": "localhost",
+        "subdomain": "@",
+        "pathSegments": [],
+        "inferredTitle": "Localhost"
+      }
+    },
+    {
+      "id": "URL-14",
+      "description": "Extract URL from Direct Share text stripping trailing punctuation and tracking params",
+      "input": {
+        "rawText": "Olha esse vídeo incrível: https://youtu.be/dQw4w9WgXcQ?si=abc123!"
+      },
+      "expected": {
+        "extractedUrl": "https://youtu.be/dQw4w9WgXcQ?si=abc123",
+        "residualText": "Olha esse vídeo incrível",
+        "canonicalUrl": "https://youtu.be/dQw4w9WgXcQ",
+        "domain": "youtu.be",
+        "subdomain": "@",
+        "pathSegments": ["dQw4w9WgXcQ"]
+      }
+    }
+  ],
+  "smartCategorizer": [
+    {
+      "id": "SMART-01",
+      "description": "Category 1: Dev & Tech via GitHub domain match",
+      "input": {
+        "rawUrl": "https://github.com/kotlin/kotlinx.coroutines",
+        "title": "Kotlin Coroutines Library"
+      },
+      "expected": {
+        "folderPath": "Dev & Tech",
+        "matchedCategoryId": "dev_tech",
+        "tags": ["dev", "tech", "github", "dev-tech", "kotlin", "coroutines", "library"]
+      }
+    },
+    {
+      "id": "SMART-02",
+      "description": "Category 2: Vídeo & Mídia via YouTube domain match",
+      "input": {
+        "rawUrl": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "title": "Podcast Arquitetura Offline"
+      },
+      "expected": {
+        "folderPath": "Vídeo & Mídia",
+        "matchedCategoryId": "video_media",
+        "tags": ["video", "midia", "youtube", "vídeo-mídia", "podcast", "arquitetura", "offline"]
+      }
+    },
+    {
+      "id": "SMART-03",
+      "description": "Category 3: Cyber & Sec via OWASP domain match",
+      "input": {
+        "rawUrl": "https://owasp.org/www-project-top-ten/",
+        "title": "OWASP Top Ten Security Risks"
+      },
+      "expected": {
+        "folderPath": "Cyber & Sec",
+        "matchedCategoryId": "cyber_sec",
+        "tags": ["cyber", "security", "owasp", "cyber-sec", "risks"]
+      }
+    },
+    {
+      "id": "SMART-04",
+      "description": "Category 4: Social & Fóruns via Reddit domain match",
+      "input": {
+        "rawUrl": "https://www.reddit.com/r/androiddev/comments/123/compose",
+        "title": "Jetpack Compose Performance Thread"
+      },
+      "expected": {
+        "folderPath": "Social & Fóruns",
+        "matchedCategoryId": "social_forums",
+        "tags": ["social", "foruns", "reddit", "social-fóruns", "jetpack", "compose", "performance"]
+      }
+    },
+    {
+      "id": "SMART-05",
+      "description": "Category 5: Artigos & Notícias via TabNews domain match",
+      "input": {
+        "rawUrl": "https://tabnews.com.br/publicacao/guia-sqlite",
+        "title": "Guia Completo de SQLite Local"
+      },
+      "expected": {
+        "folderPath": "Artigos & Notícias",
+        "matchedCategoryId": "articles_news",
+        "tags": ["artigos", "noticias", "tabnews", "artigos-notícias", "guia", "completo", "sqlite"]
+      }
+    },
+    {
+      "id": "SMART-06",
+      "description": "Category 6: Finanças & Compras via KaBuM domain match",
+      "input": {
+        "rawUrl": "https://www.kabum.com.br/produto/98765/ssd-nvme",
+        "title": "Oferta SSD NVMe 2TB"
+      },
+      "expected": {
+        "folderPath": "Finanças & Compras",
+        "matchedCategoryId": "finance_shopping",
+        "tags": ["financas", "compras", "kabum", "finanças-compras", "oferta", "nvme", "produto"]
+      }
+    },
+    {
+      "id": "SMART-07",
+      "description": "Category 7: Produtividade & AI via aistudio.google.com subdomain+domain match",
+      "input": {
+        "rawUrl": "https://aistudio.google.com/prompts/new",
+        "title": "Prompt Engineering Workspace"
+      },
+      "expected": {
+        "folderPath": "Produtividade & AI",
+        "matchedCategoryId": "productivity_ai",
+        "tags": ["produtividade", "ai", "google", "aistudio", "produtividade-ai", "prompt", "engineering", "workspace"]
+      }
+    },
+    {
+      "id": "SMART-08",
+      "description": "Unknown domain/keywords falls back to Geral folder with dynamic tags only",
+      "input": {
+        "rawUrl": "https://blog.padariaartesanal.com.br/receitas/pao-fermentacao",
+        "title": "Receita de Pão Caseiro"
+      },
+      "expected": {
+        "folderPath": "Geral",
+        "matchedCategoryId": null,
+        "tags": ["padariaartesanal", "blog", "receita", "caseiro", "receitas"]
+      }
+    },
+    {
+      "id": "SMART-09",
+      "description": "Custom folder preservation: GitHub link in Trabalho/Clientes/Acme keeps folder and appends Dev + acme tags",
+      "input": {
+        "rawUrl": "https://github.com/acme-inc/mobile-app",
+        "title": "Acme Mobile Repository",
+        "currentFolderPath": "Trabalho/Clientes/Acme"
+      },
+      "expected": {
+        "folderPath": "Trabalho/Clientes/Acme",
+        "matchedCategoryId": "dev_tech",
+        "tags": ["dev", "tech", "github", "acme", "mobile", "repository"]
+      }
+    },
+    {
+      "id": "SMART-10",
+      "description": "Stop-words PT/EN/technical filtering with accented Portuguese characters preserved in NFC",
+      "input": {
+        "rawUrl": "https://infra.minhaempresa.com.br/index/watch/2026",
+        "title": "Como configurar vídeos para home index com Docker"
+      },
+      "expected": {
+        "folderPath": "Dev & Tech",
+        "matchedCategoryId": "dev_tech",
+        "tags": ["dev", "tech", "minhaempresa", "infra", "dev-tech", "configurar", "vídeos", "docker"]
+      }
+    },
+    {
+      "id": "SMART-11",
+      "description": "Enforce strict maximum ceiling of 8 tags without duplicates when existingTags + category + dynamics exceed 8",
+      "input": {
+        "rawUrl": "https://github.com/atoll/sync-engine",
+        "title": "Sync Engine Architecture",
+        "existingTags": ["favorito", "projeto", "offline", "e2ee", "mobile", "desktop"]
+      },
+      "expected": {
+        "folderPath": "Dev & Tech",
+        "matchedCategoryId": "dev_tech",
+        "tags": ["favorito", "projeto", "offline", "e2ee", "mobile", "desktop", "dev", "tech"]
+      }
+    }
+  ],
+  "bookmarkMerge": [
+    {
+      "id": "MERGE-01",
+      "description": "Simple duplicate merges tags deterministically, removes duplicates, and caps at 8 tags",
+      "input": {
+        "nowMs": 1735689700000,
+        "existing": {
+          "id": "01941f2e-1000-7000-8000-000000000001",
+          "url": "https://github.com/atoll/core",
+          "canonicalUrl": "https://github.com/atoll/core",
+          "title": "Atoll Core",
+          "domain": "github.com",
+          "subdomain": "@",
+          "folderPath": "Dev & Tech",
+          "tags": ["dev", "tech", "github", "atoll", "core"],
+          "notes": "",
+          "faviconUrl": null,
+          "isFavorite": false,
+          "aiCategorized": true,
+          "createdAt": 1735689600000,
+          "updatedAt": 1735689600000,
+          "deletedAt": null,
+          "titleWasInferred": false
+        },
+        "incoming": {
+          "url": "https://github.com/atoll/core?utm_source=share",
+          "canonicalUrl": "https://github.com/atoll/core",
+          "title": "Atoll Core",
+          "domain": "github.com",
+          "subdomain": "@",
+          "folderPath": "Dev & Tech",
+          "tags": ["github", "typescript", "kotlin", "sync", "offline"],
+          "notes": "",
+          "faviconUrl": null,
+          "isFavorite": false,
+          "aiCategorized": true,
+          "titleWasInferred": false
+        }
+      },
+      "expected": {
+        "id": "01941f2e-1000-7000-8000-000000000001",
+        "createdAt": 1735689600000,
+        "updatedAt": 1735689700000,
+        "deletedAt": null,
+        "folderPath": "Dev & Tech",
+        "title": "Atoll Core",
+        "notes": "",
+        "isFavorite": false,
+        "tags": ["dev", "tech", "github", "atoll", "core", "typescript", "kotlin", "sync"]
+      }
+    },
+    {
+      "id": "MERGE-02",
+      "description": "Preserve existing custom folderPath when incoming bookmark arrives in Geral",
+      "input": {
+        "nowMs": 1735689800000,
+        "existing": {
+          "id": "01941f2e-2000-7000-8000-000000000002",
+          "url": "https://developer.android.com/jetpack",
+          "canonicalUrl": "https://developer.android.com/jetpack",
+          "title": "Android Jetpack",
+          "domain": "android.com",
+          "subdomain": "developer",
+          "folderPath": "Trabalho/Dev/Android",
+          "tags": ["dev", "android"],
+          "notes": "Referência oficial",
+          "faviconUrl": null,
+          "isFavorite": true,
+          "aiCategorized": false,
+          "createdAt": 1735689600000,
+          "updatedAt": 1735689600000,
+          "deletedAt": null,
+          "titleWasInferred": false
+        },
+        "incoming": {
+          "url": "https://developer.android.com/jetpack",
+          "canonicalUrl": "https://developer.android.com/jetpack",
+          "title": "Android Jetpack",
+          "domain": "android.com",
+          "subdomain": "developer",
+          "folderPath": "Geral",
+          "tags": ["jetpack"],
+          "notes": "",
+          "faviconUrl": null,
+          "isFavorite": false,
+          "aiCategorized": true,
+          "titleWasInferred": false
+        }
+      },
+      "expected": {
+        "id": "01941f2e-2000-7000-8000-000000000002",
+        "createdAt": 1735689600000,
+        "updatedAt": 1735689800000,
+        "deletedAt": null,
+        "folderPath": "Trabalho/Dev/Android",
+        "title": "Android Jetpack",
+        "notes": "Referência oficial",
+        "isFavorite": true,
+        "tags": ["dev", "android", "jetpack"]
+      }
+    },
+    {
+      "id": "MERGE-03",
+      "description": "Promote existing Geral folder to specific incoming folderPath",
+      "input": {
+        "nowMs": 1735689900000,
+        "existing": {
+          "id": "01941f2e-3000-7000-8000-000000000003",
+          "url": "https://kotlinlang.org/docs/home.html",
+          "canonicalUrl": "https://kotlinlang.org/docs/home.html",
+          "title": "Kotlin Docs",
+          "domain": "kotlinlang.org",
+          "subdomain": "@",
+          "folderPath": "Geral",
+          "tags": ["kotlinlang"],
+          "notes": "",
+          "faviconUrl": null,
+          "isFavorite": false,
+          "aiCategorized": false,
+          "createdAt": 1735689600000,
+          "updatedAt": 1735689600000,
+          "deletedAt": null,
+          "titleWasInferred": false
+        },
+        "incoming": {
+          "url": "https://kotlinlang.org/docs/home.html",
+          "canonicalUrl": "https://kotlinlang.org/docs/home.html",
+          "title": "Kotlin Docs",
+          "domain": "kotlinlang.org",
+          "subdomain": "@",
+          "folderPath": "Dev & Tech",
+          "tags": ["dev", "kotlin"],
+          "notes": "",
+          "faviconUrl": null,
+          "isFavorite": false,
+          "aiCategorized": true,
+          "titleWasInferred": false
+        }
+      },
+      "expected": {
+        "id": "01941f2e-3000-7000-8000-000000000003",
+        "createdAt": 1735689600000,
+        "updatedAt": 1735689900000,
+        "deletedAt": null,
+        "folderPath": "Dev & Tech",
+        "title": "Kotlin Docs",
+        "notes": "",
+        "isFavorite": false,
+        "tags": ["kotlinlang", "dev", "kotlin"]
+      }
+    },
+    {
+      "id": "MERGE-04",
+      "description": "Replace inferred title with explicit incoming title (titleWasInferred: true -> false)",
+      "input": {
+        "nowMs": 1735690000000,
+        "existing": {
+          "id": "01941f2e-4000-7000-8000-000000000004",
+          "url": "https://example.com/docs/getting-started",
+          "canonicalUrl": "https://example.com/docs/getting-started",
+          "title": "Getting started — example.com",
+          "domain": "example.com",
+          "subdomain": "@",
+          "folderPath": "Geral",
+          "tags": ["example"],
+          "notes": "",
+          "faviconUrl": null,
+          "isFavorite": false,
+          "aiCategorized": true,
+          "createdAt": 1735689600000,
+          "updatedAt": 1735689600000,
+          "deletedAt": null,
+          "titleWasInferred": true
+        },
+        "incoming": {
+          "url": "https://example.com/docs/getting-started",
+          "canonicalUrl": "https://example.com/docs/getting-started",
+          "title": "Documentação Oficial — Guia Inicial",
+          "domain": "example.com",
+          "subdomain": "@",
+          "folderPath": "Artigos & Notícias",
+          "tags": ["artigos", "guia"],
+          "notes": "",
+          "faviconUrl": null,
+          "isFavorite": false,
+          "aiCategorized": true,
+          "titleWasInferred": false
+        }
+      },
+      "expected": {
+        "id": "01941f2e-4000-7000-8000-000000000004",
+        "createdAt": 1735689600000,
+        "updatedAt": 1735690000000,
+        "deletedAt": null,
+        "folderPath": "Artigos & Notícias",
+        "title": "Documentação Oficial — Guia Inicial",
+        "notes": "",
+        "isFavorite": false,
+        "tags": ["example", "artigos", "guia"]
+      }
+    },
+    {
+      "id": "MERGE-05",
+      "description": "Preserve existing explicit title, concatenate distinct incoming notes with newline, set isFavorite OR, and clear deletedAt",
+      "input": {
+        "nowMs": 1735690100000,
+        "existing": {
+          "id": "01941f2e-5000-7000-8000-000000000005",
+          "url": "https://owasp.org/www-project-top-ten",
+          "canonicalUrl": "https://owasp.org/www-project-top-ten",
+          "title": "OWASP Top 10 Manual",
+          "domain": "owasp.org",
+          "subdomain": "@",
+          "folderPath": "Cyber & Sec",
+          "tags": ["cyber", "security"],
+          "notes": "Ler seção A01",
+          "faviconUrl": null,
+          "isFavorite": false,
+          "aiCategorized": true,
+          "createdAt": 1735689600000,
+          "updatedAt": 1735689600000,
+          "deletedAt": 1735689650000,
+          "titleWasInferred": false
+        },
+        "incoming": {
+          "url": "https://owasp.org/www-project-top-ten",
+          "canonicalUrl": "https://owasp.org/www-project-top-ten",
+          "title": "Www project top ten — owasp.org",
+          "domain": "owasp.org",
+          "subdomain": "@",
+          "folderPath": "Geral",
+          "tags": ["owasp"],
+          "notes": "Revisar com o time na sprint",
+          "faviconUrl": null,
+          "isFavorite": true,
+          "aiCategorized": true,
+          "titleWasInferred": true
+        }
+      },
+      "expected": {
+        "id": "01941f2e-5000-7000-8000-000000000005",
+        "createdAt": 1735689600000,
+        "updatedAt": 1735690100000,
+        "deletedAt": null,
+        "folderPath": "Cyber & Sec",
+        "title": "OWASP Top 10 Manual",
+        "notes": "Ler seção A01\nRevisar com o time na sprint",
+        "isFavorite": true,
+        "tags": ["cyber", "security", "owasp"]
+      }
+    }
+  ]
+}

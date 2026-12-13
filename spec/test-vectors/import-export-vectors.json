@@ -1,0 +1,462 @@
+{
+  "metadata": {
+    "schemaVersion": 1,
+    "description": "Language-agnostic Golden Test Vectors for Netscape HTML import/export, legacy NullVault v1 JSON migration, and BackupExportV2 round-trip validation."
+  },
+  "netscapeHtmlCases": [
+    {
+      "id": "HTML-01",
+      "description": "Deep hierarchy without folder-name collision: Trabalho/Dev/Android and Pessoal/Dev/Android remain distinct",
+      "nowMs": 1735689600000,
+      "html": "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n  <DT><H3 PERSONAL_TOOLBAR_FOLDER=\"true\">Bookmarks bar</H3>\n  <DL><p>\n    <DT><H3>Trabalho</H3>\n    <DL><p>\n      <DT><H3>Dev</H3>\n      <DL><p>\n        <DT><H3>Android</H3>\n        <DL><p>\n          <DT><A HREF=\"https://developer.android.com/compose\" ADD_DATE=\"1700000100\">Compose Docs</A>\n        </DL><p>\n      </DL><p>\n    </DL><p>\n    <DT><H3>Pessoal</H3>\n    <DL><p>\n      <DT><H3>Dev</H3>\n      <DL><p>\n        <DT><H3>Android</H3>\n        <DL><p>\n          <DT><A HREF=\"https://kotlinlang.org/docs/android-overview.html\" ADD_DATE=\"1700000200\">Kotlin Android</A>\n        </DL><p>\n      </DL><p>\n    </DL><p>\n  </DL><p>\n</DL><p>",
+      "expected": {
+        "skipped": 0,
+        "bookmarks": [
+          {
+            "canonicalUrl": "https://developer.android.com/compose",
+            "title": "Compose Docs",
+            "folderPath": "Trabalho/Dev/Android",
+            "domain": "android.com",
+            "subdomain": "developer",
+            "createdAt": 1700000100000
+          },
+          {
+            "canonicalUrl": "https://kotlinlang.org/docs/android-overview.html",
+            "title": "Kotlin Android",
+            "folderPath": "Pessoal/Dev/Android",
+            "domain": "kotlinlang.org",
+            "subdomain": "@",
+            "createdAt": 1700000200000
+          }
+        ]
+      }
+    },
+    {
+      "id": "HTML-02",
+      "description": "Decode HTML entities in title and HREF query parameters while stripping tracking params",
+      "nowMs": 1735689600000,
+      "html": "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<DL><p>\n  <DT><H3>Leitura &amp; Refer&#xEA;ncias</H3>\n  <DL><p>\n    <DT><A ADD_DATE=\"1700000300\" ICON=\"data:image/png;base64,AAAA\" HREF=\"https://example.com/search?b=2&amp;utm_source=x&amp;a=1\">C++ &amp; Rust &lt;Guide&gt; &quot;2026&quot;</A>\n  </DL><p>\n</DL><p>",
+      "expected": {
+        "skipped": 0,
+        "bookmarks": [
+          {
+            "canonicalUrl": "https://example.com/search?a=1&b=2",
+            "title": "C++ & Rust <Guide> \"2026\"",
+            "folderPath": "Leitura & Referências",
+            "domain": "example.com",
+            "subdomain": "@",
+            "createdAt": 1700000300000
+          }
+        ]
+      }
+    },
+    {
+      "id": "HTML-03",
+      "description": "Sanitize embedded slash inside folder name (UI/UX Design -> UI - UX Design) without breaking tree levels",
+      "nowMs": 1735689600000,
+      "html": "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<DL><p>\n  <DT><H3>Design</H3>\n  <DL><p>\n    <DT><H3>UI/UX Design</H3>\n    <DL><p>\n      <DT><A HREF=\"https://www.figma.com/community\" ADD_DATE=\"1700000400\">Figma Community</A>\n    </DL><p>\n  </DL><p>\n</DL><p>",
+      "expected": {
+        "skipped": 0,
+        "bookmarks": [
+          {
+            "canonicalUrl": "https://www.figma.com/community",
+            "title": "Figma Community",
+            "folderPath": "Design/UI - UX Design",
+            "domain": "figma.com",
+            "subdomain": "@",
+            "createdAt": 1700000400000
+          }
+        ]
+      }
+    },
+    {
+      "id": "HTML-04",
+      "description": "Skip non-web schemes (javascript:, chrome:) cleanly while importing valid https:// links",
+      "nowMs": 1735689600000,
+      "html": "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<DL><p>\n  <DT><A HREF=\"javascript:void(0)\" ADD_DATE=\"1700000500\">Bookmarklet</A>\n  <DT><A HREF=\"chrome://settings\" ADD_DATE=\"1700000501\">Chrome Settings</A>\n  <DT><A HREF=\"https://github.com/atoll/spec\" ADD_DATE=\"1700000502\">Atoll Spec</A>\n</DL><p>",
+      "expected": {
+        "skipped": 2,
+        "bookmarks": [
+          {
+            "canonicalUrl": "https://github.com/atoll/spec",
+            "title": "Atoll Spec",
+            "folderPath": "Geral",
+            "domain": "github.com",
+            "subdomain": "@",
+            "createdAt": 1700000502000
+          }
+        ]
+      }
+    },
+    {
+      "id": "HTML-05",
+      "description": "Convert ADD_DATE Unix seconds to milliseconds and fall back to nowMs when absent or invalid",
+      "nowMs": 1735689999000,
+      "html": "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<DL><p>\n  <DT><A HREF=\"https://docs.rs/tokio\" ADD_DATE=\"1700000000\">Tokio Docs</A>\n  <DT><A HREF=\"https://crates.io/crates/serde\">Serde Crate</A>\n</DL><p>",
+      "expected": {
+        "skipped": 0,
+        "bookmarks": [
+          {
+            "canonicalUrl": "https://docs.rs/tokio",
+            "title": "Tokio Docs",
+            "folderPath": "Geral",
+            "domain": "docs.rs",
+            "subdomain": "@",
+            "createdAt": 1700000000000
+          },
+          {
+            "canonicalUrl": "https://crates.io/crates/serde",
+            "title": "Serde Crate",
+            "folderPath": "Geral",
+            "domain": "crates.io",
+            "subdomain": "@",
+            "createdAt": 1735689999000
+          }
+        ]
+      }
+    },
+    {
+      "id": "HTML-06",
+      "description": "Root link without folder and empty title defaults to folderPath Geral and inferred title from URL",
+      "nowMs": 1735689600000,
+      "html": "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<DL><p>\n  <DT><A HREF=\"https://docs.meusite.com.br/guia/primeiro_passos/\" ADD_DATE=\"1700000600\"></A>\n</DL><p>",
+      "expected": {
+        "skipped": 0,
+        "bookmarks": [
+          {
+            "canonicalUrl": "https://docs.meusite.com.br/guia/primeiro_passos",
+            "title": "Primeiro passos — meusite.com.br",
+            "folderPath": "Geral",
+            "domain": "meusite.com.br",
+            "subdomain": "docs",
+            "createdAt": 1700000600000
+          }
+        ]
+      }
+    }
+  ],
+  "legacyV1MigrationCases": [
+    {
+      "id": "V1-01",
+      "description": "Migrate NullVault v1 backup: comma-separated tags -> normalized array, fix .com.br PSL domain/subdomain, preserve notes and isFavorite",
+      "nowMs": 1735690000000,
+      "rawJson": {
+        "version": 1,
+        "exportedAt": 1710000000000,
+        "bookmarks": [
+          {
+            "url": "https://docs.meusite.com.br/api/auth/?utm_source=newsletter&z=2&a=1",
+            "title": "Auth API Docs",
+            "domain": "com.br",
+            "subdomain": "docs.meusite",
+            "folderPath": "Trabalho/Dev/Backend",
+            "tags": "Dev, github, Kotlin, dev, api",
+            "notes": "Usar token Bearer na v2",
+            "isFavorite": true,
+            "createdAt": 1709000000000
+          }
+        ]
+      },
+      "expected": {
+        "sourceVersion": 1,
+        "skipped": 0,
+        "islandsCount": 0,
+        "islandTabsCount": 0,
+        "bookmarks": [
+          {
+            "canonicalUrl": "https://docs.meusite.com.br/api/auth?a=1&z=2",
+            "title": "Auth API Docs",
+            "domain": "meusite.com.br",
+            "subdomain": "docs",
+            "folderPath": "Trabalho/Dev/Backend",
+            "tags": ["dev", "github", "kotlin", "api"],
+            "notes": "Usar token Bearer na v2",
+            "isFavorite": true,
+            "aiCategorized": true,
+            "createdAt": 1709000000000,
+            "updatedAt": 1709000000000,
+            "deletedAt": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "V1-02",
+      "description": "Migrate NullVault v1 with two equivalent URLs (one with utm_source=twitter, one clean) -> single deduplicated bookmark with merged tags",
+      "nowMs": 1735690100000,
+      "rawJson": {
+        "version": 1,
+        "exportedAt": 1710000100000,
+        "bookmarks": [
+          {
+            "url": "https://github.com/atoll/core?utm_source=twitter",
+            "title": "Atoll Core",
+            "domain": "github.com",
+            "subdomain": "@",
+            "folderPath": "Dev & Tech",
+            "tags": "dev, github, typescript",
+            "notes": "Repositório principal",
+            "isFavorite": false,
+            "createdAt": 1709100000000
+          },
+          {
+            "url": "https://github.com/atoll/core/",
+            "title": "Atoll Core",
+            "domain": "github.com",
+            "subdomain": "@",
+            "folderPath": "Geral",
+            "tags": "github, kotlin, offline",
+            "notes": "Sincronizado no Android",
+            "isFavorite": true,
+            "createdAt": 1709200000000
+          }
+        ]
+      },
+      "expectedAfterMerge": {
+        "count": 1,
+        "addedCount": 1,
+        "updatedCount": 0,
+        "bookmark": {
+          "canonicalUrl": "https://github.com/atoll/core",
+          "title": "Atoll Core",
+          "domain": "github.com",
+          "subdomain": "@",
+          "folderPath": "Dev & Tech",
+          "tags": ["dev", "github", "typescript", "kotlin", "offline"],
+          "notes": "Repositório principal\nSincronizado no Android",
+          "isFavorite": true,
+          "deletedAt": null
+        }
+      }
+    }
+  ],
+  "roundTripDataset": {
+    "exportedAt": 1735691000000,
+    "islands": [
+      {
+        "id": "01941f2e-0001-7000-8000-000000000001",
+        "name": "Atoll Core Dev",
+        "colorToken": "blue",
+        "icon": "code",
+        "status": "active",
+        "sortOrder": 0,
+        "isPinned": true,
+        "createdAt": 1735689000000,
+        "updatedAt": 1735689500000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0002-7000-8000-000000000002",
+        "name": "Leitura Tarde",
+        "colorToken": "purple",
+        "icon": "book",
+        "status": "parked",
+        "sortOrder": 1,
+        "isPinned": false,
+        "createdAt": 1735689100000,
+        "updatedAt": 1735689600000,
+        "deletedAt": null
+      }
+    ],
+    "islandTabs": [
+      {
+        "id": "01941f2e-0101-7000-8000-000000000101",
+        "islandId": "01941f2e-0001-7000-8000-000000000001",
+        "url": "https://github.com/atoll/core",
+        "canonicalUrl": "https://github.com/atoll/core",
+        "title": "Atoll Core Repo",
+        "domain": "github.com",
+        "faviconUrl": "https://github.com/favicon.ico",
+        "sortOrder": 0,
+        "isPinned": true,
+        "sourceDevice": "pc-linux",
+        "createdAt": 1735689010000,
+        "updatedAt": 1735689010000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0102-7000-8000-000000000102",
+        "islandId": "01941f2e-0001-7000-8000-000000000001",
+        "url": "https://developer.android.com/jetpack/compose",
+        "canonicalUrl": "https://developer.android.com/jetpack/compose",
+        "title": "Jetpack Compose",
+        "domain": "android.com",
+        "faviconUrl": null,
+        "sortOrder": 1,
+        "isPinned": false,
+        "sourceDevice": "android-pixel",
+        "createdAt": 1735689020000,
+        "updatedAt": 1735689020000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0103-7000-8000-000000000103",
+        "islandId": "01941f2e-0002-7000-8000-000000000002",
+        "url": "https://tabnews.com.br/destaques",
+        "canonicalUrl": "https://tabnews.com.br/destaques",
+        "title": "TabNews Destaques",
+        "domain": "tabnews.com.br",
+        "faviconUrl": null,
+        "sortOrder": 0,
+        "isPinned": false,
+        "sourceDevice": "pc-linux",
+        "createdAt": 1735689110000,
+        "updatedAt": 1735689110000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0104-7000-8000-000000000104",
+        "islandId": "01941f2e-0002-7000-8000-000000000002",
+        "url": "https://news.ycombinator.com/",
+        "canonicalUrl": "https://news.ycombinator.com/",
+        "title": "Hacker News",
+        "domain": "ycombinator.com",
+        "faviconUrl": null,
+        "sortOrder": 1,
+        "isPinned": false,
+        "sourceDevice": "android-pixel",
+        "createdAt": 1735689120000,
+        "updatedAt": 1735689120000,
+        "deletedAt": null
+      }
+    ],
+    "bookmarks": [
+      {
+        "id": "01941f2e-0201-7000-8000-000000000201",
+        "url": "https://developer.android.com/compose",
+        "canonicalUrl": "https://developer.android.com/compose",
+        "title": "Jetpack Compose Docs",
+        "domain": "android.com",
+        "subdomain": "developer",
+        "folderPath": "Trabalho/Dev/Android",
+        "tags": ["dev", "tech", "android", "compose"],
+        "notes": "Guia principal",
+        "faviconUrl": null,
+        "isFavorite": true,
+        "aiCategorized": true,
+        "createdAt": 1735689600000,
+        "updatedAt": 1735689600000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0202-7000-8000-000000000202",
+        "url": "https://kotlinlang.org/docs/coroutines-overview.html",
+        "canonicalUrl": "https://kotlinlang.org/docs/coroutines-overview.html",
+        "title": "Kotlin Coroutines",
+        "domain": "kotlinlang.org",
+        "subdomain": "@",
+        "folderPath": "Pessoal/Dev/Android",
+        "tags": ["dev", "kotlin", "coroutines"],
+        "notes": "",
+        "faviconUrl": null,
+        "isFavorite": false,
+        "aiCategorized": true,
+        "createdAt": 1735689660000,
+        "updatedAt": 1735689660000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0203-7000-8000-000000000203",
+        "url": "https://docs.rs/axum",
+        "canonicalUrl": "https://docs.rs/axum",
+        "title": "Axum Web Framework",
+        "domain": "docs.rs",
+        "subdomain": "@",
+        "folderPath": "Trabalho/Dev/Backend",
+        "tags": ["dev", "rust", "axum"],
+        "notes": "",
+        "faviconUrl": null,
+        "isFavorite": false,
+        "aiCategorized": true,
+        "createdAt": 1735689720000,
+        "updatedAt": 1735689720000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0204-7000-8000-000000000204",
+        "url": "https://www.figma.com/design-systems",
+        "canonicalUrl": "https://www.figma.com/design-systems",
+        "title": "Design Systems Handbook",
+        "domain": "figma.com",
+        "subdomain": "@",
+        "folderPath": "Trabalho/Design/UI - UX",
+        "tags": ["produtividade", "figma", "design"],
+        "notes": "",
+        "faviconUrl": null,
+        "isFavorite": true,
+        "aiCategorized": true,
+        "createdAt": 1735689780000,
+        "updatedAt": 1735689780000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0205-7000-8000-000000000205",
+        "url": "https://owasp.org/www-project-top-ten",
+        "canonicalUrl": "https://owasp.org/www-project-top-ten",
+        "title": "OWASP Top 10",
+        "domain": "owasp.org",
+        "subdomain": "@",
+        "folderPath": "Estudos/Sec/OWASP",
+        "tags": ["cyber", "security", "owasp"],
+        "notes": "Checklist anual",
+        "faviconUrl": null,
+        "isFavorite": false,
+        "aiCategorized": true,
+        "createdAt": 1735689840000,
+        "updatedAt": 1735689840000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0206-7000-8000-000000000206",
+        "url": "https://www.gov.br/pt-br",
+        "canonicalUrl": "https://www.gov.br/pt-br",
+        "title": "Portal Gov.br",
+        "domain": "gov.br",
+        "subdomain": "@",
+        "folderPath": "Geral",
+        "tags": ["gov"],
+        "notes": "",
+        "faviconUrl": null,
+        "isFavorite": false,
+        "aiCategorized": false,
+        "createdAt": 1735689900000,
+        "updatedAt": 1735689900000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0207-7000-8000-000000000207",
+        "url": "https://aistudio.google.com/prompts?a=1&b=2",
+        "canonicalUrl": "https://aistudio.google.com/prompts?a=1&b=2",
+        "title": "Prompt & \"Eval\" <Guide>",
+        "domain": "google.com",
+        "subdomain": "aistudio",
+        "folderPath": "Estudos/AI/Prompts",
+        "tags": ["produtividade", "ai", "aistudio"],
+        "notes": "",
+        "faviconUrl": null,
+        "isFavorite": true,
+        "aiCategorized": true,
+        "createdAt": 1735689960000,
+        "updatedAt": 1735689960000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0208-7000-8000-000000000208",
+        "url": "https://example.com/deleted-item",
+        "canonicalUrl": "https://example.com/deleted-item",
+        "title": "Tombstone Bookmark",
+        "domain": "example.com",
+        "subdomain": "@",
+        "folderPath": "Arquivo/Antigo",
+        "tags": ["arquivo"],
+        "notes": "Removido",
+        "faviconUrl": null,
+        "isFavorite": false,
+        "aiCategorized": false,
+        "createdAt": 1735689500000,
+        "updatedAt": 1735690050000,
+        "deletedAt": 1735690050000
+      }
+    ]
+  }
+}

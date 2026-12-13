@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "id": "cyber_neon",
+  "displayName": "Cyber Neon",
+  "shortCode": "CYBER",
+  "mode": "dark",
+  "colors": {
+    "background": "#050B08",
+    "surface": "#0A1410",
+    "surfaceElevated": "#0F1E18",
+    "primary": "#00FF9C",
+    "onPrimary": "#050B08",
+    "secondary": "#00E5FF",
+    "tertiary": "#FF2A85",
+    "error": "#FF3B5C",
+    "textPrimary": "#D9FFE8",
+    "textMuted": "#689F84",
+    "border": "#143326",
+    "borderFocus": "#00FF9C"
+  },
+  "islandPalette": {
+    "blue": "#00B8FF",
+    "purple": "#C084FC",
+    "green": "#00FF9C",
+    "orange": "#FF9F1C",
+    "red": "#FF3B5C",
+    "cyan": "#00E5FF",
+    "pink": "#FF2A85",
+    "yellow": "#FCEE09"
+  },
+  "typography": {
+    "family": "mono",
+    "fontStackWeb": "'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace",
+    "fontKeyAndroid": "jetbrains_mono",
+    "baseSizePx": 13,
+    "headingWeight": 700,
+    "uppercaseLabels": true
+  },
+  "shape": {
+    "cardRadiusDp": 2,
+    "buttonRadiusDp": 2,
+    "chipRadiusDp": 2,
+    "inputRadiusDp": 2,
+    "widgetOuterRadiusPx": 4,
+    "widgetInnerRadiusPx": 2
+  },
+  "surface": {
+    "style": "outlined",
+    "borderWidthDp": 1,
+    "elevationDp": 0
+  },
+  "density": {
+    "preset": "compact",
+    "cardPaddingDp": 10,
+    "listGapDp": 6,
+    "itemMinHeightDp": 36
+  },
+  "chrome": {
+    "terminalChrome": true,
+    "commandPrefix": ">_ ",
+    "statusPrefix": "[SYS] ",
+    "searchPlaceholder": "$ grep -i \"buscar...\"",
+    "blinkCursor": true
+  }
+}

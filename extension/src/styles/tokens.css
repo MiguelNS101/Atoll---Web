@@ -1,0 +1,130 @@
+@import "tailwindcss";
+
+@theme {
+  --color-bg: var(--atoll-bg);
+  --color-surface: var(--atoll-surface);
+  --color-surface-elevated: var(--atoll-surface-elevated);
+  --color-primary: var(--atoll-primary);
+  --color-on-primary: var(--atoll-on-primary);
+  --color-secondary: var(--atoll-secondary);
+  --color-tertiary: var(--atoll-tertiary);
+  --color-error: var(--atoll-error);
+  --color-text-primary: var(--atoll-text-primary);
+  --color-text-muted: var(--atoll-text-muted);
+  --color-border: var(--atoll-border);
+  --color-border-focus: var(--atoll-border-focus);
+
+  --font-ui: var(--atoll-font-ui);
+
+  --radius-card: var(--atoll-radius-card);
+  --radius-btn: var(--atoll-radius-btn);
+  --radius-chip: var(--atoll-radius-chip);
+  --radius-input: var(--atoll-radius-input);
+
+  --spacing-card: var(--atoll-card-padding);
+  --spacing-list-gap: var(--atoll-list-gap);
+}
+
+:root {
+  /* Default Clean Light tokens to prevent FOUC before JS hydration */
+  --atoll-bg: #F8FAFC;
+  --atoll-surface: #FFFFFF;
+  --atoll-surface-elevated: #F1F5F9;
+  --atoll-primary: #2563EB;
+  --atoll-on-primary: #FFFFFF;
+  --atoll-secondary: #4F46E5;
+  --atoll-tertiary: #0D9488;
+  --atoll-error: #DC2626;
+  --atoll-text-primary: #0F172A;
+  --atoll-text-muted: #64748B;
+  --atoll-border: #E2E8F0;
+  --atoll-border-focus: #2563EB;
+
+  --atoll-island-blue: #2563EB;
+  --atoll-island-purple: #7C3AED;
+  --atoll-island-green: #16A34A;
+  --atoll-island-orange: #EA580C;
+  --atoll-island-red: #DC2626;
+  --atoll-island-cyan: #0891B2;
+  --atoll-island-pink: #DB2777;
+  --atoll-island-yellow: #CA8A04;
+
+  --atoll-font-ui: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --atoll-font-size: 14px;
+  --atoll-heading-weight: 600;
+
+  --atoll-radius-card: 14px;
+  --atoll-radius-btn: 10px;
+  --atoll-radius-chip: 999px;
+  --atoll-radius-input: 10px;
+
+  --atoll-border-width: 1px;
+  --atoll-elevation: 2;
+
+  --atoll-card-padding: 14px;
+  --atoll-list-gap: 10px;
+  --atoll-item-min-height: 44px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background-color: var(--atoll-bg);
+  color: var(--atoll-text-primary);
+  font-family: var(--atoll-font-ui);
+  font-size: var(--atoll-font-size);
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+.atoll-heading {
+  font-weight: var(--atoll-heading-weight);
+}
+
+.atoll-item {
+  min-height: var(--atoll-item-min-height);
+}
+
+[data-terminal-chrome="true"] .atoll-label {
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+[data-surface-style="elevated"] .atoll-card {
+  box-shadow: 0 1px 3px 0 rgb(0 0 0 / 0.08), 0 1px 2px -1px rgb(0 0 0 / 0.06);
+}
+
+[data-surface-style="outlined"] .atoll-card {
+  box-shadow: none;
+}
+
+@keyframes atoll-blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
+.atoll-cursor-blink {
+  animation: atoll-blink 500ms step-end infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .atoll-cursor-blink {
+    animation: none;
+  }
+}

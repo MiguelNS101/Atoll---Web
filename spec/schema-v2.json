@@ -1,0 +1,364 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atoll.app/spec/schema-v2.json",
+  "title": "Atoll Core Data Schema v2",
+  "description": "Strict data contracts shared across Atoll PC Extension (TypeScript) and Android App (Kotlin) for Islands, Tabs, Bookmarks, E2EE Sync, Pairing, and Backup Export.",
+  "$defs": {
+    "UUIDv7": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$",
+      "description": "RFC 9562 UUIDv7 identifier."
+    },
+    "ColorToken": {
+      "type": "string",
+      "enum": [
+        "blue",
+        "purple",
+        "green",
+        "orange",
+        "red",
+        "cyan",
+        "pink",
+        "yellow"
+      ],
+      "description": "Semantic island color token mapped by active AtollThemePack."
+    },
+    "TimestampMs": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Unix epoch timestamp in milliseconds (UTC)."
+    },
+    "NullableTimestampMs": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "description": "Nullable Unix epoch timestamp in milliseconds (UTC) for soft-delete tombstones."
+    },
+    "Base64String": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+      "description": "Standard Base64-encoded binary payload."
+    },
+    "Island": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "colorToken",
+        "icon",
+        "status",
+        "sortOrder",
+        "isPinned",
+        "createdAt",
+        "updatedAt",
+        "deletedAt"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/UUIDv7"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "colorToken": {
+          "$ref": "#/$defs/ColorToken"
+        },
+        "icon": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "parked"]
+        },
+        "sortOrder": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "isPinned": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "deletedAt": {
+          "$ref": "#/$defs/NullableTimestampMs"
+        }
+      }
+    },
+    "IslandTab": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "islandId",
+        "url",
+        "canonicalUrl",
+        "title",
+        "domain",
+        "faviconUrl",
+        "sortOrder",
+        "isPinned",
+        "sourceDevice",
+        "createdAt",
+        "updatedAt",
+        "deletedAt"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/UUIDv7"
+        },
+        "islandId": {
+          "$ref": "#/$defs/UUIDv7"
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "canonicalUrl": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "type": "string"
+        },
+        "domain": {
+          "type": "string",
+          "minLength": 1
+        },
+        "faviconUrl": {
+          "type": ["string", "null"]
+        },
+        "sortOrder": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "isPinned": {
+          "type": "boolean"
+        },
+        "sourceDevice": {
+          "type": "string",
+          "minLength": 1
+        },
+        "createdAt": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "deletedAt": {
+          "$ref": "#/$defs/NullableTimestampMs"
+        }
+      }
+    },
+    "Bookmark": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "url",
+        "canonicalUrl",
+        "title",
+        "domain",
+        "subdomain",
+        "folderPath",
+        "tags",
+        "notes",
+        "faviconUrl",
+        "isFavorite",
+        "aiCategorized",
+        "createdAt",
+        "updatedAt",
+        "deletedAt"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/UUIDv7"
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "canonicalUrl": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "type": "string"
+        },
+        "domain": {
+          "type": "string",
+          "minLength": 1
+        },
+        "subdomain": {
+          "type": "string",
+          "minLength": 1,
+          "default": "@"
+        },
+        "folderPath": {
+          "type": "string",
+          "minLength": 1,
+          "default": "Geral",
+          "description": "Hierarchical folder path separated by '/', e.g. 'Trabalho/Dev/Android'."
+        },
+        "tags": {
+          "type": "array",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32,
+            "pattern": "^[a-z0-9][a-z0-9_-]*$"
+          }
+        },
+        "notes": {
+          "type": "string"
+        },
+        "faviconUrl": {
+          "type": ["string", "null"]
+        },
+        "isFavorite": {
+          "type": "boolean"
+        },
+        "aiCategorized": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "deletedAt": {
+          "$ref": "#/$defs/NullableTimestampMs"
+        }
+      }
+    },
+    "CryptoEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "iv", "ct"],
+      "properties": {
+        "v": {
+          "type": "integer",
+          "const": 1
+        },
+        "iv": {
+          "$ref": "#/$defs/Base64String"
+        },
+        "ct": {
+          "$ref": "#/$defs/Base64String"
+        }
+      }
+    },
+    "SyncRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "entityType",
+        "updatedAt",
+        "deletedAt",
+        "encrypted",
+        "payload"
+      ],
+      "properties": {
+        "id": {
+          "oneOf": [
+            { "$ref": "#/$defs/UUIDv7" },
+            { "const": "_e2ee_meta" }
+          ]
+        },
+        "entityType": {
+          "type": "string",
+          "enum": ["island", "island_tab", "bookmark", "e2ee_meta"]
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "deletedAt": {
+          "$ref": "#/$defs/NullableTimestampMs"
+        },
+        "encrypted": {
+          "type": "boolean"
+        },
+        "payload": {
+          "type": "string"
+        }
+      }
+    },
+    "PairingPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "driver", "config"],
+      "properties": {
+        "v": {
+          "type": "integer",
+          "const": 2
+        },
+        "driver": {
+          "type": "string",
+          "enum": ["lan", "supabase", "firebase", "gist"]
+        },
+        "config": {
+          "type": "object",
+          "description": "Driver configuration string key-value map. Must NEVER include the E2EE password or passphrase.",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "propertyNames": {
+            "not": {
+              "pattern": "^([pP][aA][sS][sS]([wW][oO][rR][dD]|[pP][hH][rR][aA][sS][eE])|[eE]2[eE][eE].*|[eE][nN][cC][rR][yY][pP][tT][iI][oO][nN].*[kK][eE][yY]|[mM][aA][sS][tT][eE][rR].*[kK][eE][yY])$"
+            }
+          }
+        }
+      }
+    },
+    "BackupExportV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "exportedAt",
+        "islands",
+        "islandTabs",
+        "bookmarks"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "type": "integer",
+          "const": 2
+        },
+        "exportedAt": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "islands": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Island"
+          }
+        },
+        "islandTabs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IslandTab"
+          }
+        },
+        "bookmarks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Bookmark"
+          }
+        }
+      }
+    }
+  }
+}

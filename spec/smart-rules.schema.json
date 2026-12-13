@@ -1,0 +1,169 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atoll.app/spec/smart-rules.schema.json",
+  "title": "AtollSmartRules",
+  "description": "Strict schema for Atoll offline Smart Organizer categorization and URL cleaning rules.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "trackingParams",
+    "limits",
+    "defaultFolder",
+    "categories",
+    "stopWords"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "trackingParams": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "description": "Exact query parameter names or prefix wildcards (e.g. 'utm_*', 'fbclid') stripped during URL canonicalization.",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[a-zA-Z0-9_.-]+\\*?$"
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "maxTagsPerBookmark",
+        "maxDynamicKeywords",
+        "minKeywordLength",
+        "maxKeywordLength",
+        "minFolderTagLength",
+        "maxFolderTagLength"
+      ],
+      "properties": {
+        "maxTagsPerBookmark": {
+          "type": "integer",
+          "const": 8
+        },
+        "maxDynamicKeywords": {
+          "type": "integer",
+          "const": 3
+        },
+        "minKeywordLength": {
+          "type": "integer",
+          "const": 4
+        },
+        "maxKeywordLength": {
+          "type": "integer",
+          "const": 15
+        },
+        "minFolderTagLength": {
+          "type": "integer",
+          "const": 3
+        },
+        "maxFolderTagLength": {
+          "type": "integer",
+          "const": 18
+        }
+      }
+    },
+    "defaultFolder": {
+      "type": "string",
+      "const": "Geral"
+    },
+    "categories": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "folderName",
+          "baseTags",
+          "domains",
+          "keywords"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 48,
+            "pattern": "^[a-z0-9]+(?:_[a-z0-9]+)*$"
+          },
+          "folderName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60
+          },
+          "baseTags": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "pattern": "^[a-z0-9][a-z0-9_-]*$"
+            }
+          },
+          "domains": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 3,
+              "pattern": "^[a-z0-9-]+(?:\\.[a-z0-9-]+)+$"
+            }
+          },
+          "keywords": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 32
+            }
+          }
+        }
+      }
+    },
+    "stopWords": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pt", "en", "technical"],
+      "properties": {
+        "pt": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "en": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "technical": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "algorithm": "PBKDF2-HMAC-SHA256 + AES-256-GCM (128-bit tag, 96-bit IV)",
+  "verifierSentinel": "atoll-e2ee-v1",
+  "vectors": [
+    {
+      "id": "fast_10k_utf8_bookmark",
+      "description": "Fast PBKDF2-SHA256 (10,000 iterations) + AES-256-GCM vector with UTF-8 accents",
+      "passphrase": "atoll-senha-mestra-teste-2026!",
+      "saltBase64": "AQIDBAUGBwgJCgsMDQ4PEA==",
+      "ivBase64": "oaKjpKWmp6ipqqus",
+      "verifierIvBase64": "sbKztLW2t7i5uru8",
+      "iterations": 10000,
+      "plaintext": "{\"id\":\"01942d8e-7a10-7000-8000-000000000001\",\"title\":\"Documentação Secreta — Intranet\",\"url\":\"https://intranet.empresa.com/segredo\",\"tags\":[\"segurança\",\"e2ee\"]}",
+      "expectedEnvelope": {
+        "v": 1,
+        "iv": "oaKjpKWmp6ipqqus",
+        "ct": "UcgS6bsD9T2Pd3XCVHnVgnOVAENFwGfcgE37WImlwc2OrBqr2gNO3ryMwIbLZeHYcAy8NErMHce6/596Q+UFDEo5vBrKcppzhZyh9JCtlhxHtkI8J+cbG6X4j+7Lj3lX8dnoBJVimhUH19NUdhlV145aiR0ix5YEW7HdDDsruYdpYyY6Ll9UWgamrAas0UkL9WbnaA6JMUh6D4N9lZ3kA63aH6Oy+/Ct2VlEBctz5FfUNTB0Cg=="
+      },
+      "expectedMeta": {
+        "v": 1,
+        "kdf": "PBKDF2-SHA256",
+        "iterations": 10000,
+        "salt": "AQIDBAUGBwgJCgsMDQ4PEA==",
+        "verifier": {
+          "v": 1,
+          "iv": "sbKztLW2t7i5uru8",
+          "ct": "36UqdXqIyIrHlCPKqrrfUnRQAt3L5oWkmLFjGtE="
+        }
+      }
+    },
+    {
+      "id": "prod_600k_island_payload",
+      "description": "Production PBKDF2-SHA256 (600,000 iterations) + AES-256-GCM cross-platform vector",
+      "passphrase": "correct-horse-battery-staple-atoll-v1",
+      "saltBase64": "ECAwQFBgcICQoLDA0ODwAA==",
+      "ivBase64": "ESIzRFVmd4iZqrvM",
+      "verifierIvBase64": "ITJDVGV2h5ipusvc",
+      "iterations": 600000,
+      "plaintext": "{\"id\":\"01942d8e-7a10-7000-8000-000000000002\",\"name\":\"Pesquisa Arquitetura\",\"colorToken\":\"cyan\",\"status\":\"parked\"}",
+      "expectedEnvelope": {
+        "v": 1,
+        "iv": "ESIzRFVmd4iZqrvM",
+        "ct": "Yi9O9dhIk7SQAqX6x45+iyYxs/spEG/PCqrknu0LveaDUTTqthIT3TuzjgBD9F425jiPC5KnCwes0pO0YGykLh+uj7TqxFeX0RcA18mgdRbkOpIJo2XrsrhjB9MmCNPu9jFcTh6TNVhBMQeAAWJ50nOA3PAcBGLusgzyFnSyqUho"
+      },
+      "expectedMeta": {
+        "v": 1,
+        "kdf": "PBKDF2-SHA256",
+        "iterations": 600000,
+        "salt": "ECAwQFBgcICQoLDA0ODwAA==",
+        "verifier": {
+          "v": 1,
+          "iv": "ITJDVGV2h5ipusvc",
+          "ct": "y9PMWIEjrR6rFkp0ZM6DyALPuTs2DT0kmRwY/Oc="
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /users/{userId}/vault_records/{recordId} {
+      allow read, delete: if request.auth != null && request.auth.uid == userId;
+
+      allow create, update: if request.auth != null
+        && request.auth.uid == userId
+        && request.resource.data.id is string
+        && request.resource.data.id == recordId
+        && request.resource.data.entityType in ['island', 'island_tab', 'bookmark', 'e2ee_meta']
+        && request.resource.data.updatedAt is int
+        && (request.resource.data.deletedAt == null || request.resource.data.deletedAt is int)
+        && request.resource.data.encrypted is bool
+        && request.resource.data.payload is string
+        && (
+          resource == null
+          || request.resource.data.updatedAt >= resource.data.updatedAt
+        );
+    }
+  }
+}

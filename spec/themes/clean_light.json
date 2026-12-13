@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "id": "clean_light",
+  "displayName": "Clean Light",
+  "shortCode": "LIGHT",
+  "mode": "light",
+  "colors": {
+    "background": "#F8FAFC",
+    "surface": "#FFFFFF",
+    "surfaceElevated": "#F1F5F9",
+    "primary": "#2563EB",
+    "onPrimary": "#FFFFFF",
+    "secondary": "#4F46E5",
+    "tertiary": "#0D9488",
+    "error": "#DC2626",
+    "textPrimary": "#0F172A",
+    "textMuted": "#64748B",
+    "border": "#E2E8F0",
+    "borderFocus": "#2563EB"
+  },
+  "islandPalette": {
+    "blue": "#2563EB",
+    "purple": "#7C3AED",
+    "green": "#16A34A",
+    "orange": "#EA580C",
+    "red": "#DC2626",
+    "cyan": "#0891B2",
+    "pink": "#DB2777",
+    "yellow": "#CA8A04"
+  },
+  "typography": {
+    "family": "sans",
+    "fontStackWeb": "Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+    "fontKeyAndroid": "system_sans",
+    "baseSizePx": 14,
+    "headingWeight": 600,
+    "uppercaseLabels": false
+  },
+  "shape": {
+    "cardRadiusDp": 14,
+    "buttonRadiusDp": 10,
+    "chipRadiusDp": 999,
+    "inputRadiusDp": 10,
+    "widgetOuterRadiusPx": 20,
+    "widgetInnerRadiusPx": 12
+  },
+  "surface": {
+    "style": "elevated",
+    "borderWidthDp": 1,
+    "elevationDp": 2
+  },
+  "density": {
+    "preset": "comfortable",
+    "cardPaddingDp": 14,
+    "listGapDp": 10,
+    "itemMinHeightDp": 44
+  },
+  "chrome": {
+    "terminalChrome": false,
+    "commandPrefix": "",
+    "statusPrefix": "",
+    "searchPlaceholder": "Buscar ilhas, abas e favoritos...",
+    "blinkCursor": false
+  }
+}

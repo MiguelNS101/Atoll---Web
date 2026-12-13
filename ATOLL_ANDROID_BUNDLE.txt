@@ -1,0 +1,2839 @@
+=== FILE: ANDROID_HANDOFF.md ===
+# Atoll — Android Native Handoff Dossier
+
+> **Fonte única de verdade (gerado diretamente do código-fonte atual da Extensão PC / Web).**
+> Nenhum segredo ou credencial real está contido neste documento. Todos os contratos, constantes, regexes, rotas HTTP/WebSocket e tokens abaixo correspondem 1:1 à implementação em produção da extensão Web do Atoll.
+
+---
+
+## 1. Schema v2 & Tipos (`spec/schema-v2.json` + `extension/src/core/types.ts`)
+
+- **Versão atual do Schema:** `schemaVersion: 2` (`BackupExportV2`, `PairingPayload.v = 2`, `CryptoEnvelope.v = 1`, `E2eeMeta.v = 1`).
+- **Timestamps:** Unix epoch em milissegundos UTC (`integer >= 0`). Tombstones de soft-delete usam `deletedAt: number | null` (`null` = ativo; `>= 0` = deletado).
+
+### Regras de Validação Globais
+- **`UUIDv7` (RFC 9562):**
+  - Regex oficial: `^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$`
+  - Implementação em `extension/src/core/uuidv7.ts`: 48 bits big-endian de timestamp em ms (`bytes[0..5]`), versão `0x7` + contador monotônico de 12 bits (`rand_a` em `bytes[6..7]`, `0..4095`) garantindo ordenação estrita no mesmo milissegundo, variante RFC 9562 (`10xx` em `bytes[8]`) + 62 bits aleatórios.
+- **`ColorToken` (enum exato — 8 valores):**
+  `"blue" | "purple" | "green" | "orange" | "red" | "cyan" | "pink" | "yellow"`
+- **`IslandStatus` (enum exato — 2 valores):**
+  `"active" | "parked"`
+- **`SyncEntityType` (entidades persistidas em banco local / outbox):**
+  `"island" | "island_tab" | "bookmark"`
+- **`SyncRecordEntityType` (registros trafegados no sync remoto):**
+  `"island" | "island_tab" | "bookmark" | "e2ee_meta"`
+- **`PairingDriver` (enum exato — 4 valores):**
+  `"lan" | "supabase" | "firebase" | "gist"`
+- **`folderPath`:**
+  - Tipo `string`, obrigatório, `minLength: 1`, padrão `"Geral"` (`smartRules.defaultFolder`).
+  - Hierarquia separada por `'/'` (ex.: `"Trabalho/Dev/Android"`). Na sanitização de edição (`updateBookmarkUseCase`), barras duplicadas e espaços nas extremidades de cada segmento são removidos; se vazio, fallback `"Geral"`.
+- **`tags` (em `Bookmark`):**
+  - `string[]`, `maxItems: 8`, `uniqueItems: true`, cada item `1..32` chars; schema pattern `^[a-z0-9][a-z0-9_-]*$` (em runtime, `normalizeTag` normaliza Unicode NFC + lowercase preservando `[\p{L}\p{N}_-]`).
+
+### 1.1 `Island` (`additionalProperties: false` — todos os campos obrigatórios)
+
+| Campo JSON | Tipo | Obrigatório | Restrições / Enum |
+| :--- | :--- | :---: | :--- |
+| `id` | `string` | Sim | `UUIDv7` |
+| `name` | `string` | Sim | `minLength: 1`, `maxLength: 80` |
+| `colorToken` | `string` | Sim | `ColorToken` (`blue\|purple\|green\|orange\|red\|cyan\|pink\|yellow`) |
+| `icon` | `string` | Sim | `minLength: 1` (padrão `"layers"`) |
+| `status` | `string` | Sim | `IslandStatus` (`active\|parked`) |
+| `sortOrder` | `integer` | Sim | `minimum: 0` |
+| `isPinned` | `boolean` | Sim | — |
+| `createdAt` | `integer` | Sim | `TimestampMs` (`>= 0`) |
+| `updatedAt` | `integer` | Sim | `TimestampMs` (`>= 0`) |
+| `deletedAt` | `integer \| null` | Sim | `NullableTimestampMs` (`null` ou `>= 0`) |
+
+### 1.2 `IslandTab` (`additionalProperties: false` — todos os campos obrigatórios)
+
+| Campo JSON | Tipo | Obrigatório | Restrições / Enum |
+| :--- | :--- | :---: | :--- |
+| `id` | `string` | Sim | `UUIDv7` |
+| `islandId` | `string` | Sim | `UUIDv7` (FK para `Island.id`) |
+| `url` | `string` | Sim | URI (`http://` ou `https://`) |
+| `canonicalUrl` | `string` | Sim | `minLength: 1` (único por `[islandId+canonicalUrl]` entre ativos) |
+| `title` | `string` | Sim | — |
+| `domain` | `string` | Sim | `minLength: 1` |
+| `faviconUrl` | `string \| null` | Sim | — |
+| `sortOrder` | `integer` | Sim | `minimum: 0` |
+| `isPinned` | `boolean` | Sim | — |
+| `sourceDevice` | `string` | Sim | `minLength: 1` |
+| `createdAt` | `integer` | Sim | `TimestampMs` |
+| `updatedAt` | `integer` | Sim | `TimestampMs` |
+| `deletedAt` | `integer \| null` | Sim | `NullableTimestampMs` |
+
+### 1.3 `Bookmark` (`additionalProperties: false` — todos os campos obrigatórios)
+
+| Campo JSON | Tipo | Obrigatório | Restrições / Enum |
+| :--- | :--- | :---: | :--- |
+| `id` | `string` | Sim | `UUIDv7` |
+| `url` | `string` | Sim | URI (`http://` ou `https://`) |
+| `canonicalUrl` | `string` | Sim | `minLength: 1` (deduplicação entre ativos) |
+| `title` | `string` | Sim | — |
+| `domain` | `string` | Sim | `minLength: 1` |
+| `subdomain` | `string` | Sim | `minLength: 1`, padrão `"@"` |
+| `folderPath` | `string` | Sim | `minLength: 1`, padrão `"Geral"` |
+| `tags` | `string[]` | Sim | `maxItems: 8`, `uniqueItems: true` |
+| `notes` | `string` | Sim | padrão `""` |
+| `faviconUrl` | `string \| null` | Sim | — |
+| `isFavorite` | `boolean` | Sim | — |
+| `aiCategorized` | `boolean` | Sim | — |
+| `createdAt` | `integer` | Sim | `TimestampMs` |
+| `updatedAt` | `integer` | Sim | `TimestampMs` |
+| `deletedAt` | `integer \| null` | Sim | `NullableTimestampMs` |
+
+### 1.4 `SyncRecord` (`additionalProperties: false` — todos os campos obrigatórios)
+
+| Campo JSON | Tipo | Obrigatório | Restrições / Enum |
+| :--- | :--- | :---: | :--- |
+| `id` | `string` | Sim | `UUIDv7` OU constante exata `"_e2ee_meta"` |
+| `entityType` | `string` | Sim | `"island" \| "island_tab" \| "bookmark" \| "e2ee_meta"` |
+| `updatedAt` | `integer` | Sim | `TimestampMs` (`>= 0`) |
+| `deletedAt` | `integer \| null` | Sim | `NullableTimestampMs` |
+| `encrypted` | `boolean` | Sim | `true` = `payload` contém JSON de `CryptoEnvelope`; `false` = JSON da entidade ou `E2eeMeta` |
+| `payload` | `string` | Sim | String JSON serializada |
+
+### 1.5 `CryptoEnvelope` (`additionalProperties: false` — todos os campos obrigatórios)
+
+| Campo JSON | Tipo | Obrigatório | Restrições |
+| :--- | :--- | :---: | :--- |
+| `v` | `integer` | Sim | Constante `1` |
+| `iv` | `string` | Sim | Base64 padrão (`^[A-Za-z0-9+/]+={0,2}$`), 12 bytes decodificados |
+| `ct` | `string` | Sim | Base64 padrão (`^[A-Za-z0-9+/]+={0,2}$`), ciphertext + tag GCM 16 bytes concatenada ao final |
+
+### 1.6 `E2eeMeta` (`extension/src/sync/cryptoVault.ts`)
+
+| Campo JSON | Tipo | Obrigatório | Restrições |
+| :--- | :--- | :---: | :--- |
+| `v` | `integer` | Sim | Constante `1` |
+| `kdf` | `string` | Sim | Constante `"PBKDF2-SHA256"` |
+| `iterations` | `integer` | Sim | Padrão produção `600000` |
+| `salt` | `string` | Sim | Base64 padrão, 16 bytes decodificados |
+| `verifier` | `CryptoEnvelope` | Sim | Cifragem AES-256-GCM da string exata `"atoll-e2ee-v1"` |
+
+### 1.7 `PairingPayload` (`additionalProperties: false` — todos os campos obrigatórios)
+
+| Campo JSON | Tipo | Obrigatório | Restrições |
+| :--- | :--- | :---: | :--- |
+| `v` | `integer` | Sim | Constante `2` |
+| `driver` | `string` | Sim | `"lan" \| "supabase" \| "firebase" \| "gist"` |
+| `config` | `Record<string, string>` | Sim | Apenas valores `string`. Proibidas quaisquer chaves de segredo/senha/token/PIN/E2EE |
+
+### 1.8 `BackupExportV2` (`additionalProperties: false` — todos os campos obrigatórios)
+
+| Campo JSON | Tipo | Obrigatório | Restrições |
+| :--- | :--- | :---: | :--- |
+| `schemaVersion` | `integer` | Sim | Constante `2` |
+| `exportedAt` | `integer` | Sim | `TimestampMs` |
+| `islands` | `Island[]` | Sim | Ordenado por `sortOrder ASC, createdAt ASC, id ASC` |
+| `islandTabs` | `IslandTab[]` | Sim | Ordenado por `islandId ASC, sortOrder ASC, createdAt ASC, id ASC` |
+| `bookmarks` | `Bookmark[]` | Sim | Ordenado por `createdAt DESC, canonicalUrl ASC, id ASC` |
+
+---
+
+## 2. Regras de Paridade do Core (`extension/src/core/`)
+
+Toda lógica de normalização, categorização, merge e import/export no Android deve bater 100% com os vetores em `spec/test-vectors/`.
+
+### 2.1 `urlNormalizer.ts` (`normalizeUrl`, `extractUrlFromText`, `inferTitleFromUrl`)
+- **Esquema:** faz `trim()`. Se vazio, lança erro. Se não iniciar com `^[a-zA-Z][a-zA-Z0-9+.-]*://`, prefixa `https://`. Aceita **somente** `http:` e `https:` (outros protocolos lançam erro).
+- **Tracking Params (carregados de `spec/smart-rules.json`):**
+  - Padrões com `*` no final (ex.: `utm_*`) removem qualquer query param cujo nome em lowercase comece com o prefixo (`utm_`).
+  - Padrões exatos (`fbclid`, `gclid`, `yclid`, `mc_cid`, `mc_eid`, `si`, `ref_src`, `igshid`, `spm`, `aff_fcid`, `aff_fsk`) são comparados em lowercase.
+- **Ordenação de Query Params:** os parâmetros mantidos são ordenados lexicograficamente por `(key ASC, value ASC)` usando comparação ordinal padrão (`<` / `>`) e re-serializados com `URLSearchParams` (espaço como `+`, percent-encoding UTF-8).
+- **Pathname (`/` vs subpath):**
+  - Se pathname for vazio ou `"/"`, mantém `"/"`.
+  - Se `pathname.length > 1`, remove todas as barras finais (`/+$`) — se sobrar vazio, volta para `"/"`.
+- **Fragmento (`#hash`):** remove `#` vazio (`hash.length <= 1`), preserva fragmentos reais (ex.: `#section-2`).
+- **`canonicalUrl`:** `${parsed.origin}${normalizedPathname}${normalizedSearch}${normalizedHash}` (onde `origin` já vem em lowercase sem porta padrão `80`/`443`).
+- **`url`:** `parsed.href` (URL normalizada mantendo a query original antes do strip de tracking, porém com esquema/host normalizados).
+- **Extração de `domain` e `subdomain` via PSL (`tldts` com `{ allowPrivateDomains: false }`):**
+  - **Nota crítica para Android (Guava `InternetDomainName`):** usar apenas a seção **ICANN / registry** (equivalente a `allowPrivateDomains: false` — ex.: `foo.github.io` tem `domain = "github.io"` e `subdomain = "foo"`, NÃO `foo.github.io` como registrable domain).
+  - **IPs, `localhost` ou sem registrable domain:** `domain = hostname.toLowerCase()`, `subdomain = "@"`.
+  - **Caso especial `www.<publicSuffix>` (ex.: `www.co.uk` onde `domainWithoutSuffix === 'www'` e `!psl.subdomain`):** `domain = publicSuffix.toLowerCase()`, `subdomain = "@"`.
+  - **Caso geral:** `domain = psl.domain.toLowerCase()`. Para `subdomain`: toma `psl.subdomain.toLowerCase()`; se igual a `"www"` vira `""`; se começar com `"www."` remove o prefixo `"www."` (4 chars); se vazio vira `"@"`.
+- **`extractUrlFromText(rawText)`:** encontra primeira URL `https?://[^\s"'<>]+` (case-insensitive), remove pontuação final (`. , ; ! ? :`, além de `)` ou `]` desbalanceados), e retorna `{ url, residualText }` onde `residualText` colapsa espaços, remove separadores finais `[\s:\-–—|]+` e trunca em **100 caracteres**.
+- **`inferTitleFromUrl(normalized)`:** pega o último segmento não vazio de `pathSegments`, faz `decodeURIComponent` seguro, troca `[-_]+` por espaço, capitaliza a primeira letra e retorna `"${Segment} — ${domain}"`; se não houver path, retorna `capitalizeFirst(domain)`.
+
+### 2.2 `smartCategorizer.ts` (`normalizeTag`, `tokenizeText`, `categorizeBookmark`)
+- **Normalização Unicode:**
+  - `normalizeTag(raw)`: `raw.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}_-]+/gu, '-').replace(/^-+|-+$/g, '')`.
+  - `tokenizeText(raw)`: `raw.normalize('NFC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()`, depois `split(/\s+/)`.
+  - Stop words (`smartRules.stopWords.pt + en + technical`) carregadas em `Set` com `NFC + lowercase`.
+- **Camada 1 — Regra de Categoria (`spec/smart-rules.json`):**
+  1. **Precedência de Domínio:** percorre `categories` na ordem do JSON; match se `domain === target || domain.endsWith("." + target) || fullHost === target || fullHost.endsWith("." + target)` (onde `fullHost = subdomain !== '@' ? "${subdomain}.${domain}" : domain`).
+  2. **Fallback por Keyword:** se nenhum domínio casou, percorre `categories` na ordem e verifica se algum `kw` (`NFC + lowercase`) está presente em `Set(tokenizeText("${title} ${decodedPath}"))`.
+- **Preservação de Pasta Personalizada:**
+  - Se `currentFolderPath.trim()` for não vazio **e** diferente de `"Geral"` (`smartRules.defaultFolder`), **NUNCA sobrescreve** `folderPath`.
+  - Caso contrário, usa `matchedCategory.folderName ?? "Geral"`.
+- **Camada 2 — Tags Dinâmicas (ordem determinística exata):**
+  1. **Base do domínio** (`domainWithoutSuffix` via PSL `allowPrivateDomains: false`, se não for IP e `length >= 3`).
+  2. **Subdomínio relevante** (se `subdomain !== '@'` e `subdomain !== 'www'` e `normalizeTag(subdomain).length >= 2`).
+  3. **Tag da pasta** (último segmento de `folderPath` separado por `/`, normalizado, excluindo `"geral"`, dentro de `[minFolderTagLength=3, maxFolderTagLength=18]`).
+  4. **Até `maxDynamicKeywords` (3) tokens** de `tokenizeText("${title} ${decodedPath}")`, filtrando: `length` em `[minKeywordLength=4, maxKeywordLength=15]`, contém ao menos 1 letra Unicode (`\p{L}`), não está em `STOP_WORDS`, sem duplicatas.
+- **Merge final de tags (teto estrito de 8 — `maxTagsPerBookmark = 8`):**
+  - Ordem de prioridade: `[...existingTags, ...matchedCategory.baseTags, ...dynamicTags]`, normalizando via `normalizeTag`, deduplicando preservando primeira ocorrência e parando em 8 itens.
+
+### 2.3 `bookmarkMerge.ts` (`mergeBookmarkDuplicate`)
+Política determinística ao salvar bookmark cujo `canonicalUrl` já existe ativo localmente:
+- **Tags:** união `[...existing.tags, ...incoming.tags]`, normalizadas, deduplicadas, teto de **8**.
+- **Pasta (`folderPath`):** preserva `existing.folderPath` se for personalizada (`!== ""` e `!== "Geral"`); caso contrário adota `incoming.folderPath` (fallback `"Geral"`).
+- **Título:** só substitui `existing.title` se `existing.title.trim().length === 0` **ou** `(incoming.titleWasInferred === false && existing.titleWasInferred === true)`.
+- **Notas:** preserva `existing.notes`; se `incoming.notes.trim()` for não vazio e não estiver contido em `existing.notes`, anexa com `"\n"` (`"${existingNotes}\n${incomingNotes}"`).
+- **Demais campos:** preserva `id`, `url`, `canonicalUrl`, `domain`, `subdomain`, `createdAt`; `faviconUrl = existing.faviconUrl ?? incoming.faviconUrl ?? null`; `isFavorite = existing.isFavorite || Boolean(incoming.isFavorite)`; `aiCategorized = existing.aiCategorized || Boolean(incoming.aiCategorized)`; `updatedAt = nowMs`; `deletedAt = null`.
+
+### 2.4 `netscapeHtml.ts` e `backupJson.ts`
+- **`parseNetscapeHtml(html, nowMs)`:**
+  - Parser baseado em tokens `<H3>`, `<A>`, `<DL>`, `</DL>` com pilha `dlStack` preservando hierarquia multinível.
+  - Ignora wrappers genéricos de raiz quando no nível 0 (`PERSONAL_TOOLBAR_FOLDER="true"`, `UNFILED_BOOKMARKS_FOLDER="true"`, ou nomes em lowercase: `bookmarks`, `bookmarks bar`, `bookmarks toolbar`, `bookmarks menu`, `other bookmarks`, `mobile bookmarks`, `favorites`, `favorites bar`, `barra de favoritos`, `outros favoritos`, `menu de favoritos`, `favoritos`).
+  - Sanitiza `'/'` dentro de nomes de pastas para `' - '`.
+  - Ignora esquemas não-web (`javascript:`, `chrome:`, `edge:`, `about:`, `place:`, `data:`, `file:`, `vbscript:`, `mailto:`, `tel:`, `blob:`, `chrome-extension:`, `moz-extension:`) e qualquer `href` que não inicie com `https?://`.
+  - Converte `ADD_DATE` (segundos Unix) para milissegundos (`seconds * 1000`; fallback `nowMs`).
+  - Decodifica entidades HTML nomeadas (`amp`, `lt`, `gt`, `quot`, `apos`, `nbsp`), decimais (`&#123;`) e hex (`&#x1F;`) em passagem única.
+- **`exportNetscapeHtml(bookmarks)`:**
+  - Exporta apenas ativos (`deletedAt === null`), ordenando subpastas lexicograficamente e links por `(canonicalUrl ASC, title ASC, createdAt ASC)`. Itens em `"Geral"` vão na raiz do `<DL>`. Usa `canonicalUrl` no `HREF` e `Math.floor(createdAt / 1000)` no `ADD_DATE`.
+- **`exportBackupV2` / `parseBackupJson` / `mergeImportedBookmarks`:**
+  - Exporta `BackupExportV2` filtrando por padrão `deletedAt !== null` e `islandTabs` órfãs.
+  - `parseBackupJson` aceita `schemaVersion === 2` (Atoll v2) **ou** `version === 1` (migração automática do NullVault v1, convertendo `tags` string CSV ou array para `string[]` sanitizado, gerando UUIDv7 e marcando `aiCategorized = tags.length > 0`).
+  - `mergeImportedBookmarks` deduplica o lote recebido por `canonicalUrl` primeiro e depois mescla contra os registros ativos locais via `mergeBookmarkDuplicate`, mantendo tombstones existentes intocados.
+
+---
+
+## 3. Protocolo E2EE (`extension/src/sync/cryptoVault.ts` + `spec/test-vectors/e2ee-vectors.json`)
+
+### Parâmetros Criptográficos Exatos
+- **Versão (`E2EE_VERSION`):** `1`
+- **Cifra simétrica:** `AES-GCM` **256 bits**, tag de autenticação **128 bits** (`16` bytes anexados ao final do ciphertext — comportamento padrão tanto da Web Crypto API quanto do `javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")` com `GCMParameterSpec(128, iv)` no Android!).
+- **KDF:** `PBKDF2` com `HMAC-SHA256` (`kdf: "PBKDF2-SHA256"` — em Kotlin/Android: `SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")`, `PBEKeySpec(passphrase.toCharArray(), salt, iterations, 256)`).
+- **Iterações padrão (`PBKDF2_ITERATIONS`):** `600_000` (o valor efetivo para unlock deve ser sempre lido de `meta.iterations`).
+- **Tamanho do Salt (`SALT_BYTES`):** `16` bytes (128 bits).
+- **Tamanho do IV (`IV_BYTES`):** `12` bytes (96 bits), gerado via CSPRNG (`SecureRandom`) em toda cifragem.
+- **Formato Base64:** **Base64 padrão RFC 4648 COM padding `=`** (`[A-Za-z0-9+/]+={0,2}` — no Android: `Base64.NO_WRAP`, **NÃO** URL-safe).
+- **Encoding de texto:** UTF-8 estrito (`fatal: true`).
+- **Sentinela de Verificação (`VERIFIER_SENTINEL`):** string exata `"atoll-e2ee-v1"` (sem aspas extras nem newline).
+- **Registro remoto do `E2eeMeta`:**
+  - `id`: `"_e2ee_meta"` (`E2EE_META_RECORD_ID`)
+  - `entityType`: `"e2ee_meta"`
+  - `encrypted`: `false` (os metadados KDF + `verifier` cifrado ficam em JSON plano no campo `payload`)
+  - `deletedAt`: `null`
+- **Regra de Segurança:** a senha mestra e a `CryptoKey` derivada **NUNCA** são persistidas em disco nem exportadas em `atoll://pair`.
+
+### Vetor de Teste Determinístico para JUnit (copiado de `spec/test-vectors/e2ee-vectors.json`)
+> Para validação completa, o arquivo `spec/test-vectors/e2ee-vectors.json` também contém o vetor de produção `prod_600k_island_payload` com `600000` iterações.
+
+```json
+{
+  "id": "fast_10k_utf8_bookmark",
+  "passphrase": "atoll-senha-mestra-teste-2026!",
+  "saltBase64": "AQIDBAUGBwgJCgsMDQ4PEA==",
+  "ivBase64": "oaKjpKWmp6ipqqus",
+  "verifierIvBase64": "sbKztLW2t7i5uru8",
+  "iterations": 10000,
+  "plaintext": "{\"id\":\"01942d8e-7a10-7000-8000-000000000001\",\"title\":\"Documentação Secreta — Intranet\",\"url\":\"https://intranet.empresa.com/segredo\",\"tags\":[\"segurança\",\"e2ee\"]}",
+  "expectedEnvelope": {
+    "v": 1,
+    "iv": "oaKjpKWmp6ipqqus",
+    "ct": "UcgS6bsD9T2Pd3XCVHnVgnOVAENFwGfcgE37WImlwc2OrBqr2gNO3ryMwIbLZeHYcAy8NErMHce6/596Q+UFDEo5vBrKcppzhZyh9JCtlhxHtkI8J+cbG6X4j+7Lj3lX8dnoBJVimhUH19NUdhlV145aiR0ix5YEW7HdDDsruYdpYyY6Ll9UWgamrAas0UkL9WbnaA6JMUh6D4N9lZ3kA63aH6Oy+/Ct2VlEBctz5FfUNTB0Cg=="
+  },
+  "expectedMeta": {
+    "v": 1,
+    "kdf": "PBKDF2-SHA256",
+    "iterations": 10000,
+    "salt": "AQIDBAUGBwgJCgsMDQ4PEA==",
+    "verifier": {
+      "v": 1,
+      "iv": "sbKztLW2t7i5uru8",
+      "ct": "36UqdXqIyIrHlCPKqrrfUnRQAt3L5oWkmLFjGtE="
+    }
+  }
+}
+```
+
+---
+
+## 4. Contrato Exato do Servidor LAN v2 (`extension/src/sync/adapters/lanSyncAdapter.ts`)
+
+Base URL configurada pelo usuário (LAN ou Tailscale): ex. `http://192.168.1.50:8080` ou `http://100.x.y.z:8080` (sem barra final).
+**Autenticação:** quando o servidor exigir PIN (`pinRequired: true`), todas as rotas protegidas validam o header HTTP **`x-auth-pin: <pin>`** e retornam **`401 Unauthorized`** (ex.: `{ "error": "PIN inválido" }`) caso ausente ou incorreto.
+
+| Rota | Método / Proto | Autenticação | Query / Headers | Request Body | Response Esperado |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `/api/v2/meta` | `GET` | Pública | `Accept: application/json` | — | `200 OK`: `{ "version": 2, "deviceName": "string", "pinRequired": boolean }` |
+| `/api/v2/auth/verify` | `POST` | `x-auth-pin` | `x-auth-pin`, `Accept: application/json` | — | `200 OK`: `{ "ok": true }` ou `401` |
+| `/api/v2/sync/push` | `POST` | `x-auth-pin` | `Content-Type: application/json`, `x-auth-pin` | `{ "records": SyncRecord[] }` | `200 OK` (ex.: `{ "ok": true }`) ou `401` |
+| `/api/v2/sync/pull` | `GET` | `x-auth-pin` | Query: `?since=<cursor_ou_0>`, header `x-auth-pin` | — | `200 OK`: `{ "records": SyncRecord[], "nextCursor": "string" \| null, "hasMore": boolean }` |
+| `/api/v2/sync/e2ee-meta` | `GET` | `x-auth-pin` | `x-auth-pin`, `Accept: application/json` | — | `200 OK`: `{ "meta": E2eeMeta \| null }` ou `E2eeMeta` direto (se `404`/`405`, extensão faz fallback via `/api/v2/sync/pull?since=0` buscando `id="_e2ee_meta"`) |
+| `/api/v2/sync/e2ee-meta` | `PUT` | `x-auth-pin` | `Content-Type: application/json`, `x-auth-pin` | `{ "meta": E2eeMeta, "updatedAt": number }` | `200 OK` (se `404`/`405`, extensão faz fallback via `/api/v2/sync/push` com `SyncRecord` `id="_e2ee_meta"`, `entityType="e2ee_meta"`) |
+| `/api/v2/ws` | `WebSocket` (`ws://` / `wss://`) | Query `?pin=<urlEncodedPin>` | Conecta em `ws(s)://<host>/api/v2/ws` (anexa `?pin=...` se PIN configurado) | — | Servidor envia mensagens texto JSON: `{ "type": "delta", "records": SyncRecord[] }` |
+| `/api/v2/files` | `GET` | `x-auth-pin` | `x-auth-pin`, `Accept: application/json` | — | `200 OK`: `TransferFileMeta[]` ou `{ "files": TransferFileMeta[] }`, onde `TransferFileMeta = { "name": string, "size": number, "modified": number }` |
+| `/api/v2/upload` | `POST` | `x-auth-pin` | `x-file-name: encodeURIComponent(fileName)`, `Content-Type: application/octet-stream`, `x-auth-pin` | Bytes crus binários do arquivo | `200 OK` |
+| `/api/v2/download` | `GET` | `x-auth-pin` | Query: `?file=<encodeURIComponent(fileName)>`, `x-auth-pin` | — | `200 OK`: bytes binários (`application/octet-stream`) |
+| `/api/v2/files` | `DELETE` | `x-auth-pin` | Query: `?file=<encodeURIComponent(fileName)>`, `x-auth-pin` | — | `200 OK` |
+| `/api/v2/theme.css` | `GET` | Pública | `Accept: text/css` | — | `200 OK` (`Content-Type: text/css; charset=utf-8`): bloco `:root { --atoll-*: ...; }` com as variáveis exatas da Seção 7 para estilizar o Web Companion embutido no Android |
+
+> **Observações do cliente WebSocket (`lanSyncAdapter.ts`):**
+> - Conversão de esquema: `http://` → `ws://`, `https://` → `wss://`.
+> - Em desconexão inesperada, a extensão reconecta com backoff exponencial (`1s`, `2s`, `4s`, ... até `30s`), resetando ao abrir (`onopen`).
+> - No `unsubscribe()`, fecha o socket com código `1000` (`"unsubscribe"`).
+> - **CORS:** como a extensão/web preview chama o servidor LAN a partir de origens `chrome-extension://`, `moz-extension://` ou `http(s)://`, o servidor Ktor/HTTP no Android deve liberar CORS (`Access-Control-Allow-Origin: *`, métodos `GET, POST, PUT, DELETE, OPTIONS` e headers `Content-Type, Accept, x-auth-pin, x-file-name`).
+
+---
+
+## 5. Protocolo de Pareamento `atoll://pair` (`extension/src/sync/adapterFactory.ts`)
+
+### Formato Exato da URI
+```text
+atoll://pair?v=2&d=<driver>&cfg=<base64url>
+```
+- **Esquema / Host:** `atoll:` / `pair` (`atoll://pair`).
+- **`v`:** estritamente `"2"`.
+- **`d`:** um dos 4 drivers válidos (`lan`, `supabase`, `firebase`, `gist`).
+- **`cfg`:** `JSON.stringify(payload.config)` codificado em UTF-8 → **Base64URL SEM padding `=`** (`+`→`-`, `/`→`_`, remove `=` finais; validação estrita `^[A-Za-z0-9_-]+$`).
+
+### Chaves Públicas Aceitas por Driver
+| Driver (`d`) | Chaves obrigatórias em `cfg` | Chaves opcionais em `cfg` |
+| :--- | :--- | :--- |
+| `lan` | `baseUrl` | — |
+| `supabase` | `url`, `anonKey` | — |
+| `firebase` | `projectId`, `apiKey` | — |
+| `gist` | `gistId` | `filename` (padrão `"atoll-vault.v2.json"`) |
+
+### Chaves Estritamente Proibidas (Rejeitadas em Encode e Decode)
+Regex exata aplicada em `extension/src/sync/adapterFactory.ts` (case-insensitive):
+```regex
+/^(pass(word|phrase)|token|access_?token|refresh_?token|id_?token|pin|auth_?pin|secret.*|e2ee.*|encryption.*key|master.*key)$/i
+```
+Qualquer chave que case com esse padrão (como `password`, `passphrase`, `token`, `accessToken`, `refreshToken`, `idToken`, `pin`, `authPin`, `e2ee*`, `masterKey`, `encryptionKey`, `secret*`) **MUST** lançar erro ao gerar ou importar a URI. Todas as chaves em `config` também devem ter valores `string` não vazios.
+
+---
+
+## 6. Contratos dos Drivers Cloud & Regras de Merge (`extension/src/sync/`)
+
+### 6.1 `SyncEngine` (`extension/src/sync/syncEngine.ts`)
+- **Regra Exata de LWW (`shouldApplyRemote(local, remote)`):**
+  1. Se `!local`: **aplica** (`true`).
+  2. Se `remote.updatedAt > local.updatedAt`: **aplica** (`true`).
+  3. Se `remote.updatedAt === local.updatedAt`: **tombstone vence** — aplica somente se `remote.deletedAt !== null && local.deletedAt === null`.
+  4. Caso contrário: **ignora** (`false`, contabiliza `skippedOlderCount`).
+- **Ordem Referencial de Aplicação:**
+  1. `island` (prioridade `0`)
+  2. `island_tab` (prioridade `1`)
+  3. `bookmark` (prioridade `2`)
+  - Desempate dentro do mesmo tipo: `updatedAt ASC`.
+  - Registros com `entityType === "e2ee_meta"` são interceptados antes da transação de banco (invocam callback opcional `onE2eeMetaRecord`) e **nunca** são gravados nas tabelas de entidades.
+- **Decifragem Fora de Transação:** todos os `SyncRecord` com `encrypted === true` são decifrados **antes** de abrir a transação RW no banco local (evitando timeouts/locks de transação durante crypto). Se `encrypted === true` e `cryptoKey === null`, lança `E2eeKeyRequiredError`.
+- **Regra Estrita Anti-Loop da `syncOutbox`:**
+  - `applyRemoteRecords()` grava **exclusivamente** nas tabelas `islands`, `islandTabs` e `bookmarks` — **NUNCA** escreve em `syncOutbox`.
+- **Segurança contra Race Condition no Push (`pushPending`):**
+  - Lê `syncOutbox` ordenado por `updatedAt ASC` em lotes (`batchSize = 100`).
+  - Após `adapter.pushDeltas(batch)` concluir com sucesso, remove cada entrada da `syncOutbox` **somente se** o registro atual na outbox ainda tiver `current.updatedAt <= Math.max(entry.updatedAt, pushedRecord.updatedAt)`. Mutações locais feitas durante o push permanecem na fila para o próximo ciclo.
+- **Lock Interno:** `syncOnce()` executa `pushPending` → `pullChanges` sob lock (retornando a mesma `Promise`/job caso chamado concorrentemente).
+
+### 6.2 Supabase (`extension/src/sync/adapters/supabaseAdapter.ts` + `backend-templates/supabase-migration.sql`)
+- **Tabela:** `public.vault_records` (PK composta `(user_id, id)`).
+- **Colunas exatas (`snake_case`):**
+  - `user_id` (`uuid`, default `auth.uid()`)
+  - `id` (`text`)
+  - `entity_type` (`text`, check `in ('island', 'island_tab', 'bookmark', 'e2ee_meta')`)
+  - `updated_at` (`bigint`)
+  - `deleted_at` (`bigint`, nullable)
+  - `encrypted` (`boolean`, default `false`)
+  - `payload` (`text`)
+  - `server_seq` (`bigint`, default `nextval('public.vault_records_seq')`)
+- **Push:** `upsert(rows, { onConflict: 'user_id,id' })` em lotes de `500`. Trigger `BEFORE INSERT OR UPDATE` aplica LWW + Tombstone no servidor e avança `server_seq`.
+- **Pull / Cursor:** query `SELECT id,entity_type,updated_at,deleted_at,encrypted,payload,server_seq FROM vault_records WHERE server_seq > <cursor> ORDER BY server_seq ASC LIMIT 500` (paginando até acabar); `nextCursor = String(maxServerSeq)`.
+- **Realtime:** canal `postgres_changes` (`event: '*'`, `schema: 'public'`, `table: 'vault_records'`, `filter: "user_id=eq.${uid}"`).
+- **E2EE Meta:** linha na mesma tabela `vault_records` com `id = "_e2ee_meta"`, `entity_type = "e2ee_meta"`, `encrypted = false`.
+
+### 6.3 Firebase (`extension/src/sync/adapters/firebaseAdapter.ts` + `backend-templates/firestore.rules`)
+- **Autenticação REST (sem dependência obrigatória de SDK pesado, compatível com Firestore Rules):**
+  - Login: `POST https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${apiKey}` (`{ email, password, returnSecureToken: true }`).
+  - Refresh automático (em `401` ou 60s antes de expirar): `POST https://securetoken.googleapis.com/v1/token?key=${apiKey}` (`application/x-www-form-urlencoded`: `grant_type=refresh_token&refresh_token=...`).
+- **Path exato do documento Firestore:**
+  `projects/${projectId}/databases/(default)/documents/users/${uid}/vault_records/${recordId}`
+- **Campos exatos no documento Firestore (`camelCase`):**
+  - `id`: `stringValue` (deve ser igual a `recordId` nas Security Rules)
+  - `entityType`: `stringValue` (`"island" | "island_tab" | "bookmark" | "e2ee_meta"`)
+  - `updatedAt`: `integerValue` (inteiro Unix ms)
+  - `deletedAt`: `nullValue: null` OU `integerValue`
+  - `encrypted`: `booleanValue`
+  - `payload`: `stringValue`
+- **Push:** `POST .../documents:commit` em lotes de até `500` writes (`update` + `updateMask.fieldPaths = ['id','entityType','updatedAt','deletedAt','encrypted','payload']`).
+- **Pull / Cursor:** `POST .../users/${uid}:runQuery` com `structuredQuery` em `collectionId: "vault_records"`, filtro `updatedAt GREATER_THAN_OR_EQUAL <sinceMs>`, `orderBy: [{ fieldPath: "updatedAt", direction: "ASCENDING" }]`; `nextCursor = String(maxUpdatedAt)`. O overlap seguro (`>=`) é deduplicado pelo LWW local do `SyncEngine`.
+- **E2EE Meta:** documento em `users/${uid}/vault_records/_e2ee_meta` (`entityType: "e2ee_meta"`, `encrypted: false`).
+
+### 6.4 GitHub Gist (`extension/src/sync/adapters/gistAdapter.ts`)
+- **API Base:** `https://api.github.com` com headers `Authorization: Bearer ${token}`, `Accept: application/vnd.github+json`, `X-GitHub-Api-Version: 2022-11-28`.
+- **Nome padrão do arquivo:** `"atoll-vault.v2.json"` (em Gist privado `public: false`).
+- **Estrutura JSON do arquivo:**
+  ```json
+  {
+    "schemaVersion": 2,
+    "updatedAt": 1700000000000,
+    "records": [ /* SyncRecord[] ordenados por (id ASC, entityType ASC) */ ]
+  }
+  ```
+- **Pull / Cursor (`ETag` + `304`):** envia `GET /gists/${gistId}` com header `If-None-Match: ${sinceCursor}`. Em `304 Not Modified`, retorna `{ records: [], nextCursor: sinceCursor }`. Em `200 OK`, lê o novo header `ETag` como `nextCursor`. Se `file.truncated === true` e `file.raw_url` presente, faz `GET file.raw_url` (com `Authorization: Bearer ${token}`) antes de parsear o JSON.
+- **Push (LWW Merge):** sempre faz `GET /gists/${gistId}` antes do `PATCH`, mescla o snapshot remoto com os registros locais via LWW + Tombstone e envia `PATCH /gists/${gistId}` com `records` ordenados deterministicamente.
+- **E2EE Meta:** registro `id = "_e2ee_meta"`, `entityType = "e2ee_meta"` dentro do array `records` do mesmo arquivo.
+
+---
+
+## 7. Arquivos de `spec/` para Copiar Intactos & Variáveis CSS `--atoll-*`
+
+### 7.1 Arquivos em `spec/` para copiar para `app/src/main/assets/spec/` no Android
+Copie **exatamente estes arquivos** sem alterar chaves ou valores (mantendo a subestrutura de pastas):
+
+```text
+spec/schema-v2.json
+spec/smart-rules.json
+spec/smart-rules.schema.json
+spec/theme-tokens.schema.json
+spec/themes/clean_light.json
+spec/themes/clean_dark.json
+spec/themes/cyber_neon.json
+spec/test-vectors/url-and-smart-vectors.json
+spec/test-vectors/import-export-vectors.json
+spec/test-vectors/e2ee-vectors.json
+```
+
+> **Nota:** copie os 3 arquivos `spec/test-vectors/*.json` também para os testes unitários JVM (`app/src/test/resources/spec/test-vectors/` ou carregando direto de `assets/spec/test-vectors/`) para garantir paridade 100% entre Kotlin e TypeScript no JUnit.
+
+### 7.2 Variáveis CSS `--atoll-*` (`extension/src/styles/tokens.css` & `extension/src/theme/applyTheme.ts`)
+O endpoint **`GET /api/v2/theme.css`** do servidor LAN Android deve emitir estas **32 variáveis CSS exatas** em `:root { ... }` mapeadas 1:1 do `AtollThemePack` ativo:
+
+| Variável CSS | Origem em `spec/themes/*.json` | Formato / Unidade |
+| :--- | :--- | :--- |
+| `--atoll-bg` | `colors.background` | Hex (ex.: `#F8FAFC`) |
+| `--atoll-surface` | `colors.surface` | Hex |
+| `--atoll-surface-elevated` | `colors.surfaceElevated` | Hex |
+| `--atoll-primary` | `colors.primary` | Hex |
+| `--atoll-on-primary` | `colors.onPrimary` | Hex |
+| `--atoll-secondary` | `colors.secondary` | Hex |
+| `--atoll-tertiary` | `colors.tertiary` | Hex |
+| `--atoll-error` | `colors.error` | Hex |
+| `--atoll-text-primary` | `colors.textPrimary` | Hex |
+| `--atoll-text-muted` | `colors.textMuted` | Hex |
+| `--atoll-border` | `colors.border` | Hex |
+| `--atoll-border-focus` | `colors.borderFocus` | Hex |
+| `--atoll-island-blue` | `islandPalette.blue` | Hex |
+| `--atoll-island-purple` | `islandPalette.purple` | Hex |
+| `--atoll-island-green` | `islandPalette.green` | Hex |
+| `--atoll-island-orange` | `islandPalette.orange` | Hex |
+| `--atoll-island-red` | `islandPalette.red` | Hex |
+| `--atoll-island-cyan` | `islandPalette.cyan` | Hex |
+| `--atoll-island-pink` | `islandPalette.pink` | Hex |
+| `--atoll-island-yellow` | `islandPalette.yellow` | Hex |
+| `--atoll-font-ui` | `typography.fontStackWeb` | CSS font-family stack |
+| `--atoll-font-size` | `typography.baseSizePx` | `${value}px` |
+| `--atoll-heading-weight` | `typography.headingWeight` | Número (ex.: `600`) |
+| `--atoll-radius-card` | `shape.cardRadiusDp` | `${value}px` |
+| `--atoll-radius-btn` | `shape.buttonRadiusDp` | `${value}px` |
+| `--atoll-radius-chip` | `shape.chipRadiusDp` | `${value}px` |
+| `--atoll-radius-input` | `shape.inputRadiusDp` | `${value}px` |
+| `--atoll-border-width` | `surface.borderWidthDp` | `${value}px` |
+| `--atoll-elevation` | `surface.elevationDp` | Número sem unidade (ex.: `2`) |
+| `--atoll-card-padding` | `density.cardPaddingDp` | `${value}px` |
+| `--atoll-list-gap` | `density.listGapDp` | `${value}px` |
+| `--atoll-item-min-height` | `density.itemMinHeightDp` | `${value}px` |
+
+*(Total: 32 variáveis CSS `--atoll-*` exatas.)*
+Atributos `data-*` opcionais aplicados em `document.documentElement` no Web Companion para paridade visual completa (especialmente para o modo TUI do `cyber_neon`):
+- `data-theme-mode`: `theme.mode` (`"light"` | `"dark"`)
+- `data-surface-style`: `theme.surface.style` (`"elevated"` | `"outlined"`)
+- `data-terminal-chrome`: `String(theme.chrome.terminalChrome)` (`"true"` | `"false"`)
+=== END FILE ===
+
+=== FILE: spec/schema-v2.json ===
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atoll.app/spec/schema-v2.json",
+  "title": "Atoll Core Data Schema v2",
+  "description": "Strict data contracts shared across Atoll PC Extension (TypeScript) and Android App (Kotlin) for Islands, Tabs, Bookmarks, E2EE Sync, Pairing, and Backup Export.",
+  "$defs": {
+    "UUIDv7": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$",
+      "description": "RFC 9562 UUIDv7 identifier."
+    },
+    "ColorToken": {
+      "type": "string",
+      "enum": [
+        "blue",
+        "purple",
+        "green",
+        "orange",
+        "red",
+        "cyan",
+        "pink",
+        "yellow"
+      ],
+      "description": "Semantic island color token mapped by active AtollThemePack."
+    },
+    "TimestampMs": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Unix epoch timestamp in milliseconds (UTC)."
+    },
+    "NullableTimestampMs": {
+      "type": ["integer", "null"],
+      "minimum": 0,
+      "description": "Nullable Unix epoch timestamp in milliseconds (UTC) for soft-delete tombstones."
+    },
+    "Base64String": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+      "description": "Standard Base64-encoded binary payload."
+    },
+    "Island": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "colorToken",
+        "icon",
+        "status",
+        "sortOrder",
+        "isPinned",
+        "createdAt",
+        "updatedAt",
+        "deletedAt"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/UUIDv7"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "colorToken": {
+          "$ref": "#/$defs/ColorToken"
+        },
+        "icon": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "parked"]
+        },
+        "sortOrder": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "isPinned": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "deletedAt": {
+          "$ref": "#/$defs/NullableTimestampMs"
+        }
+      }
+    },
+    "IslandTab": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "islandId",
+        "url",
+        "canonicalUrl",
+        "title",
+        "domain",
+        "faviconUrl",
+        "sortOrder",
+        "isPinned",
+        "sourceDevice",
+        "createdAt",
+        "updatedAt",
+        "deletedAt"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/UUIDv7"
+        },
+        "islandId": {
+          "$ref": "#/$defs/UUIDv7"
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "canonicalUrl": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "type": "string"
+        },
+        "domain": {
+          "type": "string",
+          "minLength": 1
+        },
+        "faviconUrl": {
+          "type": ["string", "null"]
+        },
+        "sortOrder": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "isPinned": {
+          "type": "boolean"
+        },
+        "sourceDevice": {
+          "type": "string",
+          "minLength": 1
+        },
+        "createdAt": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "deletedAt": {
+          "$ref": "#/$defs/NullableTimestampMs"
+        }
+      }
+    },
+    "Bookmark": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "url",
+        "canonicalUrl",
+        "title",
+        "domain",
+        "subdomain",
+        "folderPath",
+        "tags",
+        "notes",
+        "faviconUrl",
+        "isFavorite",
+        "aiCategorized",
+        "createdAt",
+        "updatedAt",
+        "deletedAt"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/UUIDv7"
+        },
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "canonicalUrl": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "type": "string"
+        },
+        "domain": {
+          "type": "string",
+          "minLength": 1
+        },
+        "subdomain": {
+          "type": "string",
+          "minLength": 1,
+          "default": "@"
+        },
+        "folderPath": {
+          "type": "string",
+          "minLength": 1,
+          "default": "Geral",
+          "description": "Hierarchical folder path separated by '/', e.g. 'Trabalho/Dev/Android'."
+        },
+        "tags": {
+          "type": "array",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32,
+            "pattern": "^[a-z0-9][a-z0-9_-]*$"
+          }
+        },
+        "notes": {
+          "type": "string"
+        },
+        "faviconUrl": {
+          "type": ["string", "null"]
+        },
+        "isFavorite": {
+          "type": "boolean"
+        },
+        "aiCategorized": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "deletedAt": {
+          "$ref": "#/$defs/NullableTimestampMs"
+        }
+      }
+    },
+    "CryptoEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "iv", "ct"],
+      "properties": {
+        "v": {
+          "type": "integer",
+          "const": 1
+        },
+        "iv": {
+          "$ref": "#/$defs/Base64String"
+        },
+        "ct": {
+          "$ref": "#/$defs/Base64String"
+        }
+      }
+    },
+    "SyncRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "entityType",
+        "updatedAt",
+        "deletedAt",
+        "encrypted",
+        "payload"
+      ],
+      "properties": {
+        "id": {
+          "oneOf": [
+            { "$ref": "#/$defs/UUIDv7" },
+            { "const": "_e2ee_meta" }
+          ]
+        },
+        "entityType": {
+          "type": "string",
+          "enum": ["island", "island_tab", "bookmark", "e2ee_meta"]
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "deletedAt": {
+          "$ref": "#/$defs/NullableTimestampMs"
+        },
+        "encrypted": {
+          "type": "boolean"
+        },
+        "payload": {
+          "type": "string"
+        }
+      }
+    },
+    "PairingPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "driver", "config"],
+      "properties": {
+        "v": {
+          "type": "integer",
+          "const": 2
+        },
+        "driver": {
+          "type": "string",
+          "enum": ["lan", "supabase", "firebase", "gist"]
+        },
+        "config": {
+          "type": "object",
+          "description": "Driver configuration string key-value map. Must NEVER include the E2EE password or passphrase.",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "propertyNames": {
+            "not": {
+              "pattern": "^([pP][aA][sS][sS]([wW][oO][rR][dD]|[pP][hH][rR][aA][sS][eE])|[eE]2[eE][eE].*|[eE][nN][cC][rR][yY][pP][tT][iI][oO][nN].*[kK][eE][yY]|[mM][aA][sS][tT][eE][rR].*[kK][eE][yY])$"
+            }
+          }
+        }
+      }
+    },
+    "BackupExportV2": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "exportedAt",
+        "islands",
+        "islandTabs",
+        "bookmarks"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "type": "integer",
+          "const": 2
+        },
+        "exportedAt": {
+          "$ref": "#/$defs/TimestampMs"
+        },
+        "islands": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Island"
+          }
+        },
+        "islandTabs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IslandTab"
+          }
+        },
+        "bookmarks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Bookmark"
+          }
+        }
+      }
+    }
+  }
+}
+=== END FILE ===
+
+=== FILE: spec/smart-rules.json ===
+{
+  "schemaVersion": 1,
+  "trackingParams": [
+    "utm_*",
+    "fbclid",
+    "gclid",
+    "yclid",
+    "mc_cid",
+    "mc_eid",
+    "si",
+    "ref_src",
+    "igshid",
+    "spm",
+    "aff_fcid",
+    "aff_fsk"
+  ],
+  "limits": {
+    "maxTagsPerBookmark": 8,
+    "maxDynamicKeywords": 3,
+    "minKeywordLength": 4,
+    "maxKeywordLength": 15,
+    "minFolderTagLength": 3,
+    "maxFolderTagLength": 18
+  },
+  "defaultFolder": "Geral",
+  "categories": [
+    {
+      "id": "dev_tech",
+      "folderName": "Dev & Tech",
+      "baseTags": ["dev", "tech"],
+      "domains": [
+        "github.com",
+        "gitlab.com",
+        "stackoverflow.com",
+        "developer.android.com",
+        "kotlinlang.org",
+        "npmjs.com",
+        "docker.com",
+        "crates.io",
+        "docs.rs"
+      ],
+      "keywords": [
+        "api",
+        "sdk",
+        "git",
+        "linux",
+        "code",
+        "kotlin",
+        "python",
+        "rust",
+        "docker",
+        "typescript",
+        "react"
+      ]
+    },
+    {
+      "id": "video_media",
+      "folderName": "Vídeo & Mídia",
+      "baseTags": ["video", "midia"],
+      "domains": [
+        "youtube.com",
+        "youtu.be",
+        "twitch.tv",
+        "netflix.com",
+        "spotify.com",
+        "vimeo.com",
+        "crunchyroll.com"
+      ],
+      "keywords": [
+        "video",
+        "stream",
+        "podcast",
+        "playlist",
+        "trailer",
+        "anime"
+      ]
+    },
+    {
+      "id": "cyber_sec",
+      "folderName": "Cyber & Sec",
+      "baseTags": ["cyber", "security"],
+      "domains": [
+        "shodan.io",
+        "exploit-db.com",
+        "hackthebox.com",
+        "tryhackme.com",
+        "owasp.org",
+        "cve.mitre.org"
+      ],
+      "keywords": [
+        "cve",
+        "pentest",
+        "security",
+        "hacking",
+        "ctf",
+        "exploit",
+        "firewall"
+      ]
+    },
+    {
+      "id": "social_forums",
+      "folderName": "Social & Fóruns",
+      "baseTags": ["social", "foruns"],
+      "domains": [
+        "reddit.com",
+        "x.com",
+        "twitter.com",
+        "discord.com",
+        "linkedin.com",
+        "instagram.com",
+        "t.me",
+        "bsky.app"
+      ],
+      "keywords": [
+        "forum",
+        "thread",
+        "comunidade",
+        "post"
+      ]
+    },
+    {
+      "id": "articles_news",
+      "folderName": "Artigos & Notícias",
+      "baseTags": ["artigos", "noticias"],
+      "domains": [
+        "medium.com",
+        "dev.to",
+        "substack.com",
+        "wikipedia.org",
+        "g1.globo.com",
+        "tabnews.com.br",
+        "news.ycombinator.com"
+      ],
+      "keywords": [
+        "tutorial",
+        "guia",
+        "review",
+        "artigo",
+        "noticia",
+        "docs"
+      ]
+    },
+    {
+      "id": "finance_shopping",
+      "folderName": "Finanças & Compras",
+      "baseTags": ["financas", "compras"],
+      "domains": [
+        "amazon.com",
+        "amazon.com.br",
+        "mercadolivre.com.br",
+        "shopee.com.br",
+        "aliexpress.com",
+        "kabum.com.br",
+        "nubank.com.br",
+        "binance.com"
+      ],
+      "keywords": [
+        "preco",
+        "desconto",
+        "cupom",
+        "oferta",
+        "loja",
+        "comprar"
+      ]
+    },
+    {
+      "id": "productivity_ai",
+      "folderName": "Produtividade & AI",
+      "baseTags": ["produtividade", "ai"],
+      "domains": [
+        "chatgpt.com",
+        "openai.com",
+        "claude.ai",
+        "gemini.google.com",
+        "aistudio.google.com",
+        "notion.so",
+        "figma.com",
+        "drive.google.com",
+        "docs.google.com"
+      ],
+      "keywords": [
+        "ai",
+        "llm",
+        "prompt",
+        "gemini",
+        "template",
+        "planilha"
+      ]
+    }
+  ],
+  "stopWords": {
+    "pt": [
+      "como",
+      "para",
+      "com",
+      "sobre",
+      "entre",
+      "mais",
+      "menos",
+      "esse",
+      "essa",
+      "isso",
+      "pelo",
+      "pela",
+      "você",
+      "voce",
+      "tudo",
+      "aqui",
+      "onde",
+      "quando"
+    ],
+    "en": [
+      "with",
+      "from",
+      "that",
+      "this",
+      "have",
+      "your",
+      "about",
+      "into",
+      "what",
+      "when",
+      "where",
+      "best",
+      "guide",
+      "home"
+    ],
+    "technical": [
+      "http",
+      "https",
+      "html",
+      "index",
+      "watch",
+      "page",
+      "view",
+      "article",
+      "item",
+      "post",
+      "default",
+      "null",
+      "undefined"
+    ]
+  }
+}
+=== END FILE ===
+
+=== FILE: spec/smart-rules.schema.json ===
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atoll.app/spec/smart-rules.schema.json",
+  "title": "AtollSmartRules",
+  "description": "Strict schema for Atoll offline Smart Organizer categorization and URL cleaning rules.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "trackingParams",
+    "limits",
+    "defaultFolder",
+    "categories",
+    "stopWords"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "trackingParams": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "description": "Exact query parameter names or prefix wildcards (e.g. 'utm_*', 'fbclid') stripped during URL canonicalization.",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[a-zA-Z0-9_.-]+\\*?$"
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "maxTagsPerBookmark",
+        "maxDynamicKeywords",
+        "minKeywordLength",
+        "maxKeywordLength",
+        "minFolderTagLength",
+        "maxFolderTagLength"
+      ],
+      "properties": {
+        "maxTagsPerBookmark": {
+          "type": "integer",
+          "const": 8
+        },
+        "maxDynamicKeywords": {
+          "type": "integer",
+          "const": 3
+        },
+        "minKeywordLength": {
+          "type": "integer",
+          "const": 4
+        },
+        "maxKeywordLength": {
+          "type": "integer",
+          "const": 15
+        },
+        "minFolderTagLength": {
+          "type": "integer",
+          "const": 3
+        },
+        "maxFolderTagLength": {
+          "type": "integer",
+          "const": 18
+        }
+      }
+    },
+    "defaultFolder": {
+      "type": "string",
+      "const": "Geral"
+    },
+    "categories": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "folderName",
+          "baseTags",
+          "domains",
+          "keywords"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 48,
+            "pattern": "^[a-z0-9]+(?:_[a-z0-9]+)*$"
+          },
+          "folderName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60
+          },
+          "baseTags": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "pattern": "^[a-z0-9][a-z0-9_-]*$"
+            }
+          },
+          "domains": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 3,
+              "pattern": "^[a-z0-9-]+(?:\\.[a-z0-9-]+)+$"
+            }
+          },
+          "keywords": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 32
+            }
+          }
+        }
+      }
+    },
+    "stopWords": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pt", "en", "technical"],
+      "properties": {
+        "pt": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "en": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "technical": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}
+=== END FILE ===
+
+=== FILE: spec/test-vectors/e2ee-vectors.json ===
+{
+  "schemaVersion": 1,
+  "algorithm": "PBKDF2-HMAC-SHA256 + AES-256-GCM (128-bit tag, 96-bit IV)",
+  "verifierSentinel": "atoll-e2ee-v1",
+  "vectors": [
+    {
+      "id": "fast_10k_utf8_bookmark",
+      "description": "Fast PBKDF2-SHA256 (10,000 iterations) + AES-256-GCM vector with UTF-8 accents",
+      "passphrase": "atoll-senha-mestra-teste-2026!",
+      "saltBase64": "AQIDBAUGBwgJCgsMDQ4PEA==",
+      "ivBase64": "oaKjpKWmp6ipqqus",
+      "verifierIvBase64": "sbKztLW2t7i5uru8",
+      "iterations": 10000,
+      "plaintext": "{\"id\":\"01942d8e-7a10-7000-8000-000000000001\",\"title\":\"Documentação Secreta — Intranet\",\"url\":\"https://intranet.empresa.com/segredo\",\"tags\":[\"segurança\",\"e2ee\"]}",
+      "expectedEnvelope": {
+        "v": 1,
+        "iv": "oaKjpKWmp6ipqqus",
+        "ct": "UcgS6bsD9T2Pd3XCVHnVgnOVAENFwGfcgE37WImlwc2OrBqr2gNO3ryMwIbLZeHYcAy8NErMHce6/596Q+UFDEo5vBrKcppzhZyh9JCtlhxHtkI8J+cbG6X4j+7Lj3lX8dnoBJVimhUH19NUdhlV145aiR0ix5YEW7HdDDsruYdpYyY6Ll9UWgamrAas0UkL9WbnaA6JMUh6D4N9lZ3kA63aH6Oy+/Ct2VlEBctz5FfUNTB0Cg=="
+      },
+      "expectedMeta": {
+        "v": 1,
+        "kdf": "PBKDF2-SHA256",
+        "iterations": 10000,
+        "salt": "AQIDBAUGBwgJCgsMDQ4PEA==",
+        "verifier": {
+          "v": 1,
+          "iv": "sbKztLW2t7i5uru8",
+          "ct": "36UqdXqIyIrHlCPKqrrfUnRQAt3L5oWkmLFjGtE="
+        }
+      }
+    },
+    {
+      "id": "prod_600k_island_payload",
+      "description": "Production PBKDF2-SHA256 (600,000 iterations) + AES-256-GCM cross-platform vector",
+      "passphrase": "correct-horse-battery-staple-atoll-v1",
+      "saltBase64": "ECAwQFBgcICQoLDA0ODwAA==",
+      "ivBase64": "ESIzRFVmd4iZqrvM",
+      "verifierIvBase64": "ITJDVGV2h5ipusvc",
+      "iterations": 600000,
+      "plaintext": "{\"id\":\"01942d8e-7a10-7000-8000-000000000002\",\"name\":\"Pesquisa Arquitetura\",\"colorToken\":\"cyan\",\"status\":\"parked\"}",
+      "expectedEnvelope": {
+        "v": 1,
+        "iv": "ESIzRFVmd4iZqrvM",
+        "ct": "Yi9O9dhIk7SQAqX6x45+iyYxs/spEG/PCqrknu0LveaDUTTqthIT3TuzjgBD9F425jiPC5KnCwes0pO0YGykLh+uj7TqxFeX0RcA18mgdRbkOpIJo2XrsrhjB9MmCNPu9jFcTh6TNVhBMQeAAWJ50nOA3PAcBGLusgzyFnSyqUho"
+      },
+      "expectedMeta": {
+        "v": 1,
+        "kdf": "PBKDF2-SHA256",
+        "iterations": 600000,
+        "salt": "ECAwQFBgcICQoLDA0ODwAA==",
+        "verifier": {
+          "v": 1,
+          "iv": "ITJDVGV2h5ipusvc",
+          "ct": "y9PMWIEjrR6rFkp0ZM6DyALPuTs2DT0kmRwY/Oc="
+        }
+      }
+    }
+  ]
+}
+=== END FILE ===
+
+=== FILE: spec/test-vectors/import-export-vectors.json ===
+{
+  "metadata": {
+    "schemaVersion": 1,
+    "description": "Language-agnostic Golden Test Vectors for Netscape HTML import/export, legacy NullVault v1 JSON migration, and BackupExportV2 round-trip validation."
+  },
+  "netscapeHtmlCases": [
+    {
+      "id": "HTML-01",
+      "description": "Deep hierarchy without folder-name collision: Trabalho/Dev/Android and Pessoal/Dev/Android remain distinct",
+      "nowMs": 1735689600000,
+      "html": "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n  <DT><H3 PERSONAL_TOOLBAR_FOLDER=\"true\">Bookmarks bar</H3>\n  <DL><p>\n    <DT><H3>Trabalho</H3>\n    <DL><p>\n      <DT><H3>Dev</H3>\n      <DL><p>\n        <DT><H3>Android</H3>\n        <DL><p>\n          <DT><A HREF=\"https://developer.android.com/compose\" ADD_DATE=\"1700000100\">Compose Docs</A>\n        </DL><p>\n      </DL><p>\n    </DL><p>\n    <DT><H3>Pessoal</H3>\n    <DL><p>\n      <DT><H3>Dev</H3>\n      <DL><p>\n        <DT><H3>Android</H3>\n        <DL><p>\n          <DT><A HREF=\"https://kotlinlang.org/docs/android-overview.html\" ADD_DATE=\"1700000200\">Kotlin Android</A>\n        </DL><p>\n      </DL><p>\n    </DL><p>\n  </DL><p>\n</DL><p>",
+      "expected": {
+        "skipped": 0,
+        "bookmarks": [
+          {
+            "canonicalUrl": "https://developer.android.com/compose",
+            "title": "Compose Docs",
+            "folderPath": "Trabalho/Dev/Android",
+            "domain": "android.com",
+            "subdomain": "developer",
+            "createdAt": 1700000100000
+          },
+          {
+            "canonicalUrl": "https://kotlinlang.org/docs/android-overview.html",
+            "title": "Kotlin Android",
+            "folderPath": "Pessoal/Dev/Android",
+            "domain": "kotlinlang.org",
+            "subdomain": "@",
+            "createdAt": 1700000200000
+          }
+        ]
+      }
+    },
+    {
+      "id": "HTML-02",
+      "description": "Decode HTML entities in title and HREF query parameters while stripping tracking params",
+      "nowMs": 1735689600000,
+      "html": "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<DL><p>\n  <DT><H3>Leitura &amp; Refer&#xEA;ncias</H3>\n  <DL><p>\n    <DT><A ADD_DATE=\"1700000300\" ICON=\"data:image/png;base64,AAAA\" HREF=\"https://example.com/search?b=2&amp;utm_source=x&amp;a=1\">C++ &amp; Rust &lt;Guide&gt; &quot;2026&quot;</A>\n  </DL><p>\n</DL><p>",
+      "expected": {
+        "skipped": 0,
+        "bookmarks": [
+          {
+            "canonicalUrl": "https://example.com/search?a=1&b=2",
+            "title": "C++ & Rust <Guide> \"2026\"",
+            "folderPath": "Leitura & Referências",
+            "domain": "example.com",
+            "subdomain": "@",
+            "createdAt": 1700000300000
+          }
+        ]
+      }
+    },
+    {
+      "id": "HTML-03",
+      "description": "Sanitize embedded slash inside folder name (UI/UX Design -> UI - UX Design) without breaking tree levels",
+      "nowMs": 1735689600000,
+      "html": "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<DL><p>\n  <DT><H3>Design</H3>\n  <DL><p>\n    <DT><H3>UI/UX Design</H3>\n    <DL><p>\n      <DT><A HREF=\"https://www.figma.com/community\" ADD_DATE=\"1700000400\">Figma Community</A>\n    </DL><p>\n  </DL><p>\n</DL><p>",
+      "expected": {
+        "skipped": 0,
+        "bookmarks": [
+          {
+            "canonicalUrl": "https://www.figma.com/community",
+            "title": "Figma Community",
+            "folderPath": "Design/UI - UX Design",
+            "domain": "figma.com",
+            "subdomain": "@",
+            "createdAt": 1700000400000
+          }
+        ]
+      }
+    },
+    {
+      "id": "HTML-04",
+      "description": "Skip non-web schemes (javascript:, chrome:) cleanly while importing valid https:// links",
+      "nowMs": 1735689600000,
+      "html": "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<DL><p>\n  <DT><A HREF=\"javascript:void(0)\" ADD_DATE=\"1700000500\">Bookmarklet</A>\n  <DT><A HREF=\"chrome://settings\" ADD_DATE=\"1700000501\">Chrome Settings</A>\n  <DT><A HREF=\"https://github.com/atoll/spec\" ADD_DATE=\"1700000502\">Atoll Spec</A>\n</DL><p>",
+      "expected": {
+        "skipped": 2,
+        "bookmarks": [
+          {
+            "canonicalUrl": "https://github.com/atoll/spec",
+            "title": "Atoll Spec",
+            "folderPath": "Geral",
+            "domain": "github.com",
+            "subdomain": "@",
+            "createdAt": 1700000502000
+          }
+        ]
+      }
+    },
+    {
+      "id": "HTML-05",
+      "description": "Convert ADD_DATE Unix seconds to milliseconds and fall back to nowMs when absent or invalid",
+      "nowMs": 1735689999000,
+      "html": "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<DL><p>\n  <DT><A HREF=\"https://docs.rs/tokio\" ADD_DATE=\"1700000000\">Tokio Docs</A>\n  <DT><A HREF=\"https://crates.io/crates/serde\">Serde Crate</A>\n</DL><p>",
+      "expected": {
+        "skipped": 0,
+        "bookmarks": [
+          {
+            "canonicalUrl": "https://docs.rs/tokio",
+            "title": "Tokio Docs",
+            "folderPath": "Geral",
+            "domain": "docs.rs",
+            "subdomain": "@",
+            "createdAt": 1700000000000
+          },
+          {
+            "canonicalUrl": "https://crates.io/crates/serde",
+            "title": "Serde Crate",
+            "folderPath": "Geral",
+            "domain": "crates.io",
+            "subdomain": "@",
+            "createdAt": 1735689999000
+          }
+        ]
+      }
+    },
+    {
+      "id": "HTML-06",
+      "description": "Root link without folder and empty title defaults to folderPath Geral and inferred title from URL",
+      "nowMs": 1735689600000,
+      "html": "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n<DL><p>\n  <DT><A HREF=\"https://docs.meusite.com.br/guia/primeiro_passos/\" ADD_DATE=\"1700000600\"></A>\n</DL><p>",
+      "expected": {
+        "skipped": 0,
+        "bookmarks": [
+          {
+            "canonicalUrl": "https://docs.meusite.com.br/guia/primeiro_passos",
+            "title": "Primeiro passos — meusite.com.br",
+            "folderPath": "Geral",
+            "domain": "meusite.com.br",
+            "subdomain": "docs",
+            "createdAt": 1700000600000
+          }
+        ]
+      }
+    }
+  ],
+  "legacyV1MigrationCases": [
+    {
+      "id": "V1-01",
+      "description": "Migrate NullVault v1 backup: comma-separated tags -> normalized array, fix .com.br PSL domain/subdomain, preserve notes and isFavorite",
+      "nowMs": 1735690000000,
+      "rawJson": {
+        "version": 1,
+        "exportedAt": 1710000000000,
+        "bookmarks": [
+          {
+            "url": "https://docs.meusite.com.br/api/auth/?utm_source=newsletter&z=2&a=1",
+            "title": "Auth API Docs",
+            "domain": "com.br",
+            "subdomain": "docs.meusite",
+            "folderPath": "Trabalho/Dev/Backend",
+            "tags": "Dev, github, Kotlin, dev, api",
+            "notes": "Usar token Bearer na v2",
+            "isFavorite": true,
+            "createdAt": 1709000000000
+          }
+        ]
+      },
+      "expected": {
+        "sourceVersion": 1,
+        "skipped": 0,
+        "islandsCount": 0,
+        "islandTabsCount": 0,
+        "bookmarks": [
+          {
+            "canonicalUrl": "https://docs.meusite.com.br/api/auth?a=1&z=2",
+            "title": "Auth API Docs",
+            "domain": "meusite.com.br",
+            "subdomain": "docs",
+            "folderPath": "Trabalho/Dev/Backend",
+            "tags": ["dev", "github", "kotlin", "api"],
+            "notes": "Usar token Bearer na v2",
+            "isFavorite": true,
+            "aiCategorized": true,
+            "createdAt": 1709000000000,
+            "updatedAt": 1709000000000,
+            "deletedAt": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "V1-02",
+      "description": "Migrate NullVault v1 with two equivalent URLs (one with utm_source=twitter, one clean) -> single deduplicated bookmark with merged tags",
+      "nowMs": 1735690100000,
+      "rawJson": {
+        "version": 1,
+        "exportedAt": 1710000100000,
+        "bookmarks": [
+          {
+            "url": "https://github.com/atoll/core?utm_source=twitter",
+            "title": "Atoll Core",
+            "domain": "github.com",
+            "subdomain": "@",
+            "folderPath": "Dev & Tech",
+            "tags": "dev, github, typescript",
+            "notes": "Repositório principal",
+            "isFavorite": false,
+            "createdAt": 1709100000000
+          },
+          {
+            "url": "https://github.com/atoll/core/",
+            "title": "Atoll Core",
+            "domain": "github.com",
+            "subdomain": "@",
+            "folderPath": "Geral",
+            "tags": "github, kotlin, offline",
+            "notes": "Sincronizado no Android",
+            "isFavorite": true,
+            "createdAt": 1709200000000
+          }
+        ]
+      },
+      "expectedAfterMerge": {
+        "count": 1,
+        "addedCount": 1,
+        "updatedCount": 0,
+        "bookmark": {
+          "canonicalUrl": "https://github.com/atoll/core",
+          "title": "Atoll Core",
+          "domain": "github.com",
+          "subdomain": "@",
+          "folderPath": "Dev & Tech",
+          "tags": ["dev", "github", "typescript", "kotlin", "offline"],
+          "notes": "Repositório principal\nSincronizado no Android",
+          "isFavorite": true,
+          "deletedAt": null
+        }
+      }
+    }
+  ],
+  "roundTripDataset": {
+    "exportedAt": 1735691000000,
+    "islands": [
+      {
+        "id": "01941f2e-0001-7000-8000-000000000001",
+        "name": "Atoll Core Dev",
+        "colorToken": "blue",
+        "icon": "code",
+        "status": "active",
+        "sortOrder": 0,
+        "isPinned": true,
+        "createdAt": 1735689000000,
+        "updatedAt": 1735689500000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0002-7000-8000-000000000002",
+        "name": "Leitura Tarde",
+        "colorToken": "purple",
+        "icon": "book",
+        "status": "parked",
+        "sortOrder": 1,
+        "isPinned": false,
+        "createdAt": 1735689100000,
+        "updatedAt": 1735689600000,
+        "deletedAt": null
+      }
+    ],
+    "islandTabs": [
+      {
+        "id": "01941f2e-0101-7000-8000-000000000101",
+        "islandId": "01941f2e-0001-7000-8000-000000000001",
+        "url": "https://github.com/atoll/core",
+        "canonicalUrl": "https://github.com/atoll/core",
+        "title": "Atoll Core Repo",
+        "domain": "github.com",
+        "faviconUrl": "https://github.com/favicon.ico",
+        "sortOrder": 0,
+        "isPinned": true,
+        "sourceDevice": "pc-linux",
+        "createdAt": 1735689010000,
+        "updatedAt": 1735689010000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0102-7000-8000-000000000102",
+        "islandId": "01941f2e-0001-7000-8000-000000000001",
+        "url": "https://developer.android.com/jetpack/compose",
+        "canonicalUrl": "https://developer.android.com/jetpack/compose",
+        "title": "Jetpack Compose",
+        "domain": "android.com",
+        "faviconUrl": null,
+        "sortOrder": 1,
+        "isPinned": false,
+        "sourceDevice": "android-pixel",
+        "createdAt": 1735689020000,
+        "updatedAt": 1735689020000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0103-7000-8000-000000000103",
+        "islandId": "01941f2e-0002-7000-8000-000000000002",
+        "url": "https://tabnews.com.br/destaques",
+        "canonicalUrl": "https://tabnews.com.br/destaques",
+        "title": "TabNews Destaques",
+        "domain": "tabnews.com.br",
+        "faviconUrl": null,
+        "sortOrder": 0,
+        "isPinned": false,
+        "sourceDevice": "pc-linux",
+        "createdAt": 1735689110000,
+        "updatedAt": 1735689110000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0104-7000-8000-000000000104",
+        "islandId": "01941f2e-0002-7000-8000-000000000002",
+        "url": "https://news.ycombinator.com/",
+        "canonicalUrl": "https://news.ycombinator.com/",
+        "title": "Hacker News",
+        "domain": "ycombinator.com",
+        "faviconUrl": null,
+        "sortOrder": 1,
+        "isPinned": false,
+        "sourceDevice": "android-pixel",
+        "createdAt": 1735689120000,
+        "updatedAt": 1735689120000,
+        "deletedAt": null
+      }
+    ],
+    "bookmarks": [
+      {
+        "id": "01941f2e-0201-7000-8000-000000000201",
+        "url": "https://developer.android.com/compose",
+        "canonicalUrl": "https://developer.android.com/compose",
+        "title": "Jetpack Compose Docs",
+        "domain": "android.com",
+        "subdomain": "developer",
+        "folderPath": "Trabalho/Dev/Android",
+        "tags": ["dev", "tech", "android", "compose"],
+        "notes": "Guia principal",
+        "faviconUrl": null,
+        "isFavorite": true,
+        "aiCategorized": true,
+        "createdAt": 1735689600000,
+        "updatedAt": 1735689600000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0202-7000-8000-000000000202",
+        "url": "https://kotlinlang.org/docs/coroutines-overview.html",
+        "canonicalUrl": "https://kotlinlang.org/docs/coroutines-overview.html",
+        "title": "Kotlin Coroutines",
+        "domain": "kotlinlang.org",
+        "subdomain": "@",
+        "folderPath": "Pessoal/Dev/Android",
+        "tags": ["dev", "kotlin", "coroutines"],
+        "notes": "",
+        "faviconUrl": null,
+        "isFavorite": false,
+        "aiCategorized": true,
+        "createdAt": 1735689660000,
+        "updatedAt": 1735689660000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0203-7000-8000-000000000203",
+        "url": "https://docs.rs/axum",
+        "canonicalUrl": "https://docs.rs/axum",
+        "title": "Axum Web Framework",
+        "domain": "docs.rs",
+        "subdomain": "@",
+        "folderPath": "Trabalho/Dev/Backend",
+        "tags": ["dev", "rust", "axum"],
+        "notes": "",
+        "faviconUrl": null,
+        "isFavorite": false,
+        "aiCategorized": true,
+        "createdAt": 1735689720000,
+        "updatedAt": 1735689720000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0204-7000-8000-000000000204",
+        "url": "https://www.figma.com/design-systems",
+        "canonicalUrl": "https://www.figma.com/design-systems",
+        "title": "Design Systems Handbook",
+        "domain": "figma.com",
+        "subdomain": "@",
+        "folderPath": "Trabalho/Design/UI - UX",
+        "tags": ["produtividade", "figma", "design"],
+        "notes": "",
+        "faviconUrl": null,
+        "isFavorite": true,
+        "aiCategorized": true,
+        "createdAt": 1735689780000,
+        "updatedAt": 1735689780000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0205-7000-8000-000000000205",
+        "url": "https://owasp.org/www-project-top-ten",
+        "canonicalUrl": "https://owasp.org/www-project-top-ten",
+        "title": "OWASP Top 10",
+        "domain": "owasp.org",
+        "subdomain": "@",
+        "folderPath": "Estudos/Sec/OWASP",
+        "tags": ["cyber", "security", "owasp"],
+        "notes": "Checklist anual",
+        "faviconUrl": null,
+        "isFavorite": false,
+        "aiCategorized": true,
+        "createdAt": 1735689840000,
+        "updatedAt": 1735689840000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0206-7000-8000-000000000206",
+        "url": "https://www.gov.br/pt-br",
+        "canonicalUrl": "https://www.gov.br/pt-br",
+        "title": "Portal Gov.br",
+        "domain": "gov.br",
+        "subdomain": "@",
+        "folderPath": "Geral",
+        "tags": ["gov"],
+        "notes": "",
+        "faviconUrl": null,
+        "isFavorite": false,
+        "aiCategorized": false,
+        "createdAt": 1735689900000,
+        "updatedAt": 1735689900000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0207-7000-8000-000000000207",
+        "url": "https://aistudio.google.com/prompts?a=1&b=2",
+        "canonicalUrl": "https://aistudio.google.com/prompts?a=1&b=2",
+        "title": "Prompt & \"Eval\" <Guide>",
+        "domain": "google.com",
+        "subdomain": "aistudio",
+        "folderPath": "Estudos/AI/Prompts",
+        "tags": ["produtividade", "ai", "aistudio"],
+        "notes": "",
+        "faviconUrl": null,
+        "isFavorite": true,
+        "aiCategorized": true,
+        "createdAt": 1735689960000,
+        "updatedAt": 1735689960000,
+        "deletedAt": null
+      },
+      {
+        "id": "01941f2e-0208-7000-8000-000000000208",
+        "url": "https://example.com/deleted-item",
+        "canonicalUrl": "https://example.com/deleted-item",
+        "title": "Tombstone Bookmark",
+        "domain": "example.com",
+        "subdomain": "@",
+        "folderPath": "Arquivo/Antigo",
+        "tags": ["arquivo"],
+        "notes": "Removido",
+        "faviconUrl": null,
+        "isFavorite": false,
+        "aiCategorized": false,
+        "createdAt": 1735689500000,
+        "updatedAt": 1735690050000,
+        "deletedAt": 1735690050000
+      }
+    ]
+  }
+}
+=== END FILE ===
+
+=== FILE: spec/test-vectors/url-and-smart-vectors.json ===
+{
+  "metadata": {
+    "schemaVersion": 1,
+    "description": "30 deterministic Golden Test Vectors shared between Atoll PC Extension (TypeScript/Vitest) and Android App (Kotlin/JUnit).",
+    "totalVectors": 30
+  },
+  "urlNormalization": [
+    {
+      "id": "URL-01",
+      "description": "Trim outer whitespace, add https:// when protocol is missing, and infer title from last path segment",
+      "input": {
+        "rawUrl": "   example.com/docs/getting-started_guide   "
+      },
+      "expected": {
+        "canonicalUrl": "https://example.com/docs/getting-started_guide",
+        "domain": "example.com",
+        "subdomain": "@",
+        "pathSegments": ["docs", "getting-started_guide"],
+        "inferredTitle": "Getting started guide — example.com"
+      }
+    },
+    {
+      "id": "URL-02",
+      "description": "Preserve explicit http:// scheme and lowercase protocol and hostname",
+      "input": {
+        "rawUrl": "HTTP://Example.COM/Path/Sub"
+      },
+      "expected": {
+        "canonicalUrl": "http://example.com/Path/Sub",
+        "domain": "example.com",
+        "subdomain": "@",
+        "pathSegments": ["Path", "Sub"]
+      }
+    },
+    {
+      "id": "URL-03",
+      "description": "Strip tracking query params (utm_*, fbclid, gclid, si, igshid, spm) while preserving functional params (v, page, q, tab)",
+      "input": {
+        "rawUrl": "https://example.com/search?q=atoll&utm_source=twitter&utm_medium=social&utm_campaign=launch&fbclid=abc&gclid=def&page=2&si=xyz&igshid=123&spm=a1b2&tab=all&v=99"
+      },
+      "expected": {
+        "canonicalUrl": "https://example.com/search?page=2&q=atoll&tab=all&v=99",
+        "domain": "example.com",
+        "subdomain": "@",
+        "pathSegments": ["search"]
+      }
+    },
+    {
+      "id": "URL-04",
+      "description": "Sort remaining query parameters lexicographically by [key, value]",
+      "input": {
+        "rawUrl": "https://example.com/items?z=1&a=2"
+      },
+      "expected": {
+        "canonicalUrl": "https://example.com/items?a=2&z=1",
+        "domain": "example.com",
+        "subdomain": "@",
+        "pathSegments": ["items"]
+      }
+    },
+    {
+      "id": "URL-05",
+      "description": "Remove trailing slash on non-root subpath (/docs/ -> /docs)",
+      "input": {
+        "rawUrl": "https://example.com/docs/"
+      },
+      "expected": {
+        "canonicalUrl": "https://example.com/docs",
+        "domain": "example.com",
+        "subdomain": "@",
+        "pathSegments": ["docs"]
+      }
+    },
+    {
+      "id": "URL-06",
+      "description": "Preserve root slash (/), remove empty # fragment, and infer capitalized root domain title",
+      "input": {
+        "rawUrl": "https://example.com/#"
+      },
+      "expected": {
+        "canonicalUrl": "https://example.com/",
+        "domain": "example.com",
+        "subdomain": "@",
+        "pathSegments": [],
+        "inferredTitle": "Example.com"
+      }
+    },
+    {
+      "id": "URL-07",
+      "description": "Preserve non-empty hash fragments (#section-2) while trimming subpath trailing slash",
+      "input": {
+        "rawUrl": "https://example.com/guide/#section-2"
+      },
+      "expected": {
+        "canonicalUrl": "https://example.com/guide#section-2",
+        "domain": "example.com",
+        "subdomain": "@",
+        "pathSegments": ["guide"]
+      }
+    },
+    {
+      "id": "URL-08",
+      "description": "Brazilian compound PSL domain with subdomain",
+      "input": {
+        "rawUrl": "https://docs.meusite.com.br/guia/"
+      },
+      "expected": {
+        "canonicalUrl": "https://docs.meusite.com.br/guia",
+        "domain": "meusite.com.br",
+        "subdomain": "docs",
+        "pathSegments": ["guia"]
+      }
+    },
+    {
+      "id": "URL-09",
+      "description": "Brazilian compound PSL domain stripping isolated www prefix to @",
+      "input": {
+        "rawUrl": "https://www.gov.br/pt-br"
+      },
+      "expected": {
+        "canonicalUrl": "https://www.gov.br/pt-br",
+        "domain": "gov.br",
+        "subdomain": "@",
+        "pathSegments": ["pt-br"]
+      }
+    },
+    {
+      "id": "URL-10",
+      "description": "British compound PSL domain with subdomain",
+      "input": {
+        "rawUrl": "https://shop.bbc.co.uk/items/"
+      },
+      "expected": {
+        "canonicalUrl": "https://shop.bbc.co.uk/items",
+        "domain": "bbc.co.uk",
+        "subdomain": "shop",
+        "pathSegments": ["items"]
+      }
+    },
+    {
+      "id": "URL-11",
+      "description": "Multi-level subdomain preservation",
+      "input": {
+        "rawUrl": "https://api.v2.github.com/repos"
+      },
+      "expected": {
+        "canonicalUrl": "https://api.v2.github.com/repos",
+        "domain": "github.com",
+        "subdomain": "api.v2",
+        "pathSegments": ["repos"]
+      }
+    },
+    {
+      "id": "URL-12",
+      "description": "Local IPv4 address with port keeps host as domain and subdomain as @",
+      "input": {
+        "rawUrl": "http://192.168.1.50:8080/api"
+      },
+      "expected": {
+        "canonicalUrl": "http://192.168.1.50:8080/api",
+        "domain": "192.168.1.50",
+        "subdomain": "@",
+        "pathSegments": ["api"]
+      }
+    },
+    {
+      "id": "URL-13",
+      "description": "Localhost with port defaults to https://, domain localhost, subdomain @, and capitalized title",
+      "input": {
+        "rawUrl": "localhost:3000"
+      },
+      "expected": {
+        "canonicalUrl": "https://localhost:3000/",
+        "domain": "localhost",
+        "subdomain": "@",
+        "pathSegments": [],
+        "inferredTitle": "Localhost"
+      }
+    },
+    {
+      "id": "URL-14",
+      "description": "Extract URL from Direct Share text stripping trailing punctuation and tracking params",
+      "input": {
+        "rawText": "Olha esse vídeo incrível: https://youtu.be/dQw4w9WgXcQ?si=abc123!"
+      },
+      "expected": {
+        "extractedUrl": "https://youtu.be/dQw4w9WgXcQ?si=abc123",
+        "residualText": "Olha esse vídeo incrível",
+        "canonicalUrl": "https://youtu.be/dQw4w9WgXcQ",
+        "domain": "youtu.be",
+        "subdomain": "@",
+        "pathSegments": ["dQw4w9WgXcQ"]
+      }
+    }
+  ],
+  "smartCategorizer": [
+    {
+      "id": "SMART-01",
+      "description": "Category 1: Dev & Tech via GitHub domain match",
+      "input": {
+        "rawUrl": "https://github.com/kotlin/kotlinx.coroutines",
+        "title": "Kotlin Coroutines Library"
+      },
+      "expected": {
+        "folderPath": "Dev & Tech",
+        "matchedCategoryId": "dev_tech",
+        "tags": ["dev", "tech", "github", "dev-tech", "kotlin", "coroutines", "library"]
+      }
+    },
+    {
+      "id": "SMART-02",
+      "description": "Category 2: Vídeo & Mídia via YouTube domain match",
+      "input": {
+        "rawUrl": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "title": "Podcast Arquitetura Offline"
+      },
+      "expected": {
+        "folderPath": "Vídeo & Mídia",
+        "matchedCategoryId": "video_media",
+        "tags": ["video", "midia", "youtube", "vídeo-mídia", "podcast", "arquitetura", "offline"]
+      }
+    },
+    {
+      "id": "SMART-03",
+      "description": "Category 3: Cyber & Sec via OWASP domain match",
+      "input": {
+        "rawUrl": "https://owasp.org/www-project-top-ten/",
+        "title": "OWASP Top Ten Security Risks"
+      },
+      "expected": {
+        "folderPath": "Cyber & Sec",
+        "matchedCategoryId": "cyber_sec",
+        "tags": ["cyber", "security", "owasp", "cyber-sec", "risks"]
+      }
+    },
+    {
+      "id": "SMART-04",
+      "description": "Category 4: Social & Fóruns via Reddit domain match",
+      "input": {
+        "rawUrl": "https://www.reddit.com/r/androiddev/comments/123/compose",
+        "title": "Jetpack Compose Performance Thread"
+      },
+      "expected": {
+        "folderPath": "Social & Fóruns",
+        "matchedCategoryId": "social_forums",
+        "tags": ["social", "foruns", "reddit", "social-fóruns", "jetpack", "compose", "performance"]
+      }
+    },
+    {
+      "id": "SMART-05",
+      "description": "Category 5: Artigos & Notícias via TabNews domain match",
+      "input": {
+        "rawUrl": "https://tabnews.com.br/publicacao/guia-sqlite",
+        "title": "Guia Completo de SQLite Local"
+      },
+      "expected": {
+        "folderPath": "Artigos & Notícias",
+        "matchedCategoryId": "articles_news",
+        "tags": ["artigos", "noticias", "tabnews", "artigos-notícias", "guia", "completo", "sqlite"]
+      }
+    },
+    {
+      "id": "SMART-06",
+      "description": "Category 6: Finanças & Compras via KaBuM domain match",
+      "input": {
+        "rawUrl": "https://www.kabum.com.br/produto/98765/ssd-nvme",
+        "title": "Oferta SSD NVMe 2TB"
+      },
+      "expected": {
+        "folderPath": "Finanças & Compras",
+        "matchedCategoryId": "finance_shopping",
+        "tags": ["financas", "compras", "kabum", "finanças-compras", "oferta", "nvme", "produto"]
+      }
+    },
+    {
+      "id": "SMART-07",
+      "description": "Category 7: Produtividade & AI via aistudio.google.com subdomain+domain match",
+      "input": {
+        "rawUrl": "https://aistudio.google.com/prompts/new",
+        "title": "Prompt Engineering Workspace"
+      },
+      "expected": {
+        "folderPath": "Produtividade & AI",
+        "matchedCategoryId": "productivity_ai",
+        "tags": ["produtividade", "ai", "google", "aistudio", "produtividade-ai", "prompt", "engineering", "workspace"]
+      }
+    },
+    {
+      "id": "SMART-08",
+      "description": "Unknown domain/keywords falls back to Geral folder with dynamic tags only",
+      "input": {
+        "rawUrl": "https://blog.padariaartesanal.com.br/receitas/pao-fermentacao",
+        "title": "Receita de Pão Caseiro"
+      },
+      "expected": {
+        "folderPath": "Geral",
+        "matchedCategoryId": null,
+        "tags": ["padariaartesanal", "blog", "receita", "caseiro", "receitas"]
+      }
+    },
+    {
+      "id": "SMART-09",
+      "description": "Custom folder preservation: GitHub link in Trabalho/Clientes/Acme keeps folder and appends Dev + acme tags",
+      "input": {
+        "rawUrl": "https://github.com/acme-inc/mobile-app",
+        "title": "Acme Mobile Repository",
+        "currentFolderPath": "Trabalho/Clientes/Acme"
+      },
+      "expected": {
+        "folderPath": "Trabalho/Clientes/Acme",
+        "matchedCategoryId": "dev_tech",
+        "tags": ["dev", "tech", "github", "acme", "mobile", "repository"]
+      }
+    },
+    {
+      "id": "SMART-10",
+      "description": "Stop-words PT/EN/technical filtering with accented Portuguese characters preserved in NFC",
+      "input": {
+        "rawUrl": "https://infra.minhaempresa.com.br/index/watch/2026",
+        "title": "Como configurar vídeos para home index com Docker"
+      },
+      "expected": {
+        "folderPath": "Dev & Tech",
+        "matchedCategoryId": "dev_tech",
+        "tags": ["dev", "tech", "minhaempresa", "infra", "dev-tech", "configurar", "vídeos", "docker"]
+      }
+    },
+    {
+      "id": "SMART-11",
+      "description": "Enforce strict maximum ceiling of 8 tags without duplicates when existingTags + category + dynamics exceed 8",
+      "input": {
+        "rawUrl": "https://github.com/atoll/sync-engine",
+        "title": "Sync Engine Architecture",
+        "existingTags": ["favorito", "projeto", "offline", "e2ee", "mobile", "desktop"]
+      },
+      "expected": {
+        "folderPath": "Dev & Tech",
+        "matchedCategoryId": "dev_tech",
+        "tags": ["favorito", "projeto", "offline", "e2ee", "mobile", "desktop", "dev", "tech"]
+      }
+    }
+  ],
+  "bookmarkMerge": [
+    {
+      "id": "MERGE-01",
+      "description": "Simple duplicate merges tags deterministically, removes duplicates, and caps at 8 tags",
+      "input": {
+        "nowMs": 1735689700000,
+        "existing": {
+          "id": "01941f2e-1000-7000-8000-000000000001",
+          "url": "https://github.com/atoll/core",
+          "canonicalUrl": "https://github.com/atoll/core",
+          "title": "Atoll Core",
+          "domain": "github.com",
+          "subdomain": "@",
+          "folderPath": "Dev & Tech",
+          "tags": ["dev", "tech", "github", "atoll", "core"],
+          "notes": "",
+          "faviconUrl": null,
+          "isFavorite": false,
+          "aiCategorized": true,
+          "createdAt": 1735689600000,
+          "updatedAt": 1735689600000,
+          "deletedAt": null,
+          "titleWasInferred": false
+        },
+        "incoming": {
+          "url": "https://github.com/atoll/core?utm_source=share",
+          "canonicalUrl": "https://github.com/atoll/core",
+          "title": "Atoll Core",
+          "domain": "github.com",
+          "subdomain": "@",
+          "folderPath": "Dev & Tech",
+          "tags": ["github", "typescript", "kotlin", "sync", "offline"],
+          "notes": "",
+          "faviconUrl": null,
+          "isFavorite": false,
+          "aiCategorized": true,
+          "titleWasInferred": false
+        }
+      },
+      "expected": {
+        "id": "01941f2e-1000-7000-8000-000000000001",
+        "createdAt": 1735689600000,
+        "updatedAt": 1735689700000,
+        "deletedAt": null,
+        "folderPath": "Dev & Tech",
+        "title": "Atoll Core",
+        "notes": "",
+        "isFavorite": false,
+        "tags": ["dev", "tech", "github", "atoll", "core", "typescript", "kotlin", "sync"]
+      }
+    },
+    {
+      "id": "MERGE-02",
+      "description": "Preserve existing custom folderPath when incoming bookmark arrives in Geral",
+      "input": {
+        "nowMs": 1735689800000,
+        "existing": {
+          "id": "01941f2e-2000-7000-8000-000000000002",
+          "url": "https://developer.android.com/jetpack",
+          "canonicalUrl": "https://developer.android.com/jetpack",
+          "title": "Android Jetpack",
+          "domain": "android.com",
+          "subdomain": "developer",
+          "folderPath": "Trabalho/Dev/Android",
+          "tags": ["dev", "android"],
+          "notes": "Referência oficial",
+          "faviconUrl": null,
+          "isFavorite": true,
+          "aiCategorized": false,
+          "createdAt": 1735689600000,
+          "updatedAt": 1735689600000,
+          "deletedAt": null,
+          "titleWasInferred": false
+        },
+        "incoming": {
+          "url": "https://developer.android.com/jetpack",
+          "canonicalUrl": "https://developer.android.com/jetpack",
+          "title": "Android Jetpack",
+          "domain": "android.com",
+          "subdomain": "developer",
+          "folderPath": "Geral",
+          "tags": ["jetpack"],
+          "notes": "",
+          "faviconUrl": null,
+          "isFavorite": false,
+          "aiCategorized": true,
+          "titleWasInferred": false
+        }
+      },
+      "expected": {
+        "id": "01941f2e-2000-7000-8000-000000000002",
+        "createdAt": 1735689600000,
+        "updatedAt": 1735689800000,
+        "deletedAt": null,
+        "folderPath": "Trabalho/Dev/Android",
+        "title": "Android Jetpack",
+        "notes": "Referência oficial",
+        "isFavorite": true,
+        "tags": ["dev", "android", "jetpack"]
+      }
+    },
+    {
+      "id": "MERGE-03",
+      "description": "Promote existing Geral folder to specific incoming folderPath",
+      "input": {
+        "nowMs": 1735689900000,
+        "existing": {
+          "id": "01941f2e-3000-7000-8000-000000000003",
+          "url": "https://kotlinlang.org/docs/home.html",
+          "canonicalUrl": "https://kotlinlang.org/docs/home.html",
+          "title": "Kotlin Docs",
+          "domain": "kotlinlang.org",
+          "subdomain": "@",
+          "folderPath": "Geral",
+          "tags": ["kotlinlang"],
+          "notes": "",
+          "faviconUrl": null,
+          "isFavorite": false,
+          "aiCategorized": false,
+          "createdAt": 1735689600000,
+          "updatedAt": 1735689600000,
+          "deletedAt": null,
+          "titleWasInferred": false
+        },
+        "incoming": {
+          "url": "https://kotlinlang.org/docs/home.html",
+          "canonicalUrl": "https://kotlinlang.org/docs/home.html",
+          "title": "Kotlin Docs",
+          "domain": "kotlinlang.org",
+          "subdomain": "@",
+          "folderPath": "Dev & Tech",
+          "tags": ["dev", "kotlin"],
+          "notes": "",
+          "faviconUrl": null,
+          "isFavorite": false,
+          "aiCategorized": true,
+          "titleWasInferred": false
+        }
+      },
+      "expected": {
+        "id": "01941f2e-3000-7000-8000-000000000003",
+        "createdAt": 1735689600000,
+        "updatedAt": 1735689900000,
+        "deletedAt": null,
+        "folderPath": "Dev & Tech",
+        "title": "Kotlin Docs",
+        "notes": "",
+        "isFavorite": false,
+        "tags": ["kotlinlang", "dev", "kotlin"]
+      }
+    },
+    {
+      "id": "MERGE-04",
+      "description": "Replace inferred title with explicit incoming title (titleWasInferred: true -> false)",
+      "input": {
+        "nowMs": 1735690000000,
+        "existing": {
+          "id": "01941f2e-4000-7000-8000-000000000004",
+          "url": "https://example.com/docs/getting-started",
+          "canonicalUrl": "https://example.com/docs/getting-started",
+          "title": "Getting started — example.com",
+          "domain": "example.com",
+          "subdomain": "@",
+          "folderPath": "Geral",
+          "tags": ["example"],
+          "notes": "",
+          "faviconUrl": null,
+          "isFavorite": false,
+          "aiCategorized": true,
+          "createdAt": 1735689600000,
+          "updatedAt": 1735689600000,
+          "deletedAt": null,
+          "titleWasInferred": true
+        },
+        "incoming": {
+          "url": "https://example.com/docs/getting-started",
+          "canonicalUrl": "https://example.com/docs/getting-started",
+          "title": "Documentação Oficial — Guia Inicial",
+          "domain": "example.com",
+          "subdomain": "@",
+          "folderPath": "Artigos & Notícias",
+          "tags": ["artigos", "guia"],
+          "notes": "",
+          "faviconUrl": null,
+          "isFavorite": false,
+          "aiCategorized": true,
+          "titleWasInferred": false
+        }
+      },
+      "expected": {
+        "id": "01941f2e-4000-7000-8000-000000000004",
+        "createdAt": 1735689600000,
+        "updatedAt": 1735690000000,
+        "deletedAt": null,
+        "folderPath": "Artigos & Notícias",
+        "title": "Documentação Oficial — Guia Inicial",
+        "notes": "",
+        "isFavorite": false,
+        "tags": ["example", "artigos", "guia"]
+      }
+    },
+    {
+      "id": "MERGE-05",
+      "description": "Preserve existing explicit title, concatenate distinct incoming notes with newline, set isFavorite OR, and clear deletedAt",
+      "input": {
+        "nowMs": 1735690100000,
+        "existing": {
+          "id": "01941f2e-5000-7000-8000-000000000005",
+          "url": "https://owasp.org/www-project-top-ten",
+          "canonicalUrl": "https://owasp.org/www-project-top-ten",
+          "title": "OWASP Top 10 Manual",
+          "domain": "owasp.org",
+          "subdomain": "@",
+          "folderPath": "Cyber & Sec",
+          "tags": ["cyber", "security"],
+          "notes": "Ler seção A01",
+          "faviconUrl": null,
+          "isFavorite": false,
+          "aiCategorized": true,
+          "createdAt": 1735689600000,
+          "updatedAt": 1735689600000,
+          "deletedAt": 1735689650000,
+          "titleWasInferred": false
+        },
+        "incoming": {
+          "url": "https://owasp.org/www-project-top-ten",
+          "canonicalUrl": "https://owasp.org/www-project-top-ten",
+          "title": "Www project top ten — owasp.org",
+          "domain": "owasp.org",
+          "subdomain": "@",
+          "folderPath": "Geral",
+          "tags": ["owasp"],
+          "notes": "Revisar com o time na sprint",
+          "faviconUrl": null,
+          "isFavorite": true,
+          "aiCategorized": true,
+          "titleWasInferred": true
+        }
+      },
+      "expected": {
+        "id": "01941f2e-5000-7000-8000-000000000005",
+        "createdAt": 1735689600000,
+        "updatedAt": 1735690100000,
+        "deletedAt": null,
+        "folderPath": "Cyber & Sec",
+        "title": "OWASP Top 10 Manual",
+        "notes": "Ler seção A01\nRevisar com o time na sprint",
+        "isFavorite": true,
+        "tags": ["cyber", "security", "owasp"]
+      }
+    }
+  ]
+}
+=== END FILE ===
+
+=== FILE: spec/theme-tokens.schema.json ===
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://atoll.app/spec/theme-tokens.schema.json",
+  "title": "AtollThemePack",
+  "description": "Strict theme token contract shared across Atoll PC Extension and Android App.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "id",
+    "displayName",
+    "shortCode",
+    "mode",
+    "colors",
+    "islandPalette",
+    "typography",
+    "shape",
+    "surface",
+    "density",
+    "chrome"
+  ],
+  "$defs": {
+    "HexColor": {
+      "type": "string",
+      "pattern": "^#[0-9A-Fa-f]{6}$",
+      "description": "6-digit hexadecimal RGB color (#RRGGBB)."
+    }
+  },
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9]+(?:_[a-z0-9]+)*$"
+    },
+    "displayName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "shortCode": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 12
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["light", "dark"]
+    },
+    "colors": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "background",
+        "surface",
+        "surfaceElevated",
+        "primary",
+        "onPrimary",
+        "secondary",
+        "tertiary",
+        "error",
+        "textPrimary",
+        "textMuted",
+        "border",
+        "borderFocus"
+      ],
+      "properties": {
+        "background": { "$ref": "#/$defs/HexColor" },
+        "surface": { "$ref": "#/$defs/HexColor" },
+        "surfaceElevated": { "$ref": "#/$defs/HexColor" },
+        "primary": { "$ref": "#/$defs/HexColor" },
+        "onPrimary": { "$ref": "#/$defs/HexColor" },
+        "secondary": { "$ref": "#/$defs/HexColor" },
+        "tertiary": { "$ref": "#/$defs/HexColor" },
+        "error": { "$ref": "#/$defs/HexColor" },
+        "textPrimary": { "$ref": "#/$defs/HexColor" },
+        "textMuted": { "$ref": "#/$defs/HexColor" },
+        "border": { "$ref": "#/$defs/HexColor" },
+        "borderFocus": { "$ref": "#/$defs/HexColor" }
+      }
+    },
+    "islandPalette": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "blue",
+        "purple",
+        "green",
+        "orange",
+        "red",
+        "cyan",
+        "pink",
+        "yellow"
+      ],
+      "properties": {
+        "blue": { "$ref": "#/$defs/HexColor" },
+        "purple": { "$ref": "#/$defs/HexColor" },
+        "green": { "$ref": "#/$defs/HexColor" },
+        "orange": { "$ref": "#/$defs/HexColor" },
+        "red": { "$ref": "#/$defs/HexColor" },
+        "cyan": { "$ref": "#/$defs/HexColor" },
+        "pink": { "$ref": "#/$defs/HexColor" },
+        "yellow": { "$ref": "#/$defs/HexColor" }
+      }
+    },
+    "typography": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "family",
+        "fontStackWeb",
+        "fontKeyAndroid",
+        "baseSizePx",
+        "headingWeight",
+        "uppercaseLabels"
+      ],
+      "properties": {
+        "family": {
+          "type": "string",
+          "enum": ["sans", "mono"]
+        },
+        "fontStackWeb": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fontKeyAndroid": {
+          "type": "string",
+          "enum": ["system_sans", "jetbrains_mono"]
+        },
+        "baseSizePx": {
+          "type": "integer",
+          "minimum": 12,
+          "maximum": 16
+        },
+        "headingWeight": {
+          "type": "integer",
+          "enum": [500, 600, 700]
+        },
+        "uppercaseLabels": {
+          "type": "boolean"
+        }
+      }
+    },
+    "shape": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cardRadiusDp",
+        "buttonRadiusDp",
+        "chipRadiusDp",
+        "inputRadiusDp",
+        "widgetOuterRadiusPx",
+        "widgetInnerRadiusPx"
+      ],
+      "properties": {
+        "cardRadiusDp": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999
+        },
+        "buttonRadiusDp": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999
+        },
+        "chipRadiusDp": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999
+        },
+        "inputRadiusDp": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999
+        },
+        "widgetOuterRadiusPx": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999
+        },
+        "widgetInnerRadiusPx": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999
+        }
+      }
+    },
+    "surface": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["style", "borderWidthDp", "elevationDp"],
+      "properties": {
+        "style": {
+          "type": "string",
+          "enum": ["elevated", "outlined"]
+        },
+        "borderWidthDp": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 4
+        },
+        "elevationDp": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 24
+        }
+      }
+    },
+    "density": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "preset",
+        "cardPaddingDp",
+        "listGapDp",
+        "itemMinHeightDp"
+      ],
+      "properties": {
+        "preset": {
+          "type": "string",
+          "enum": ["comfortable", "compact"]
+        },
+        "cardPaddingDp": {
+          "type": "integer",
+          "minimum": 4,
+          "maximum": 32
+        },
+        "listGapDp": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 24
+        },
+        "itemMinHeightDp": {
+          "type": "integer",
+          "minimum": 28,
+          "maximum": 72
+        }
+      }
+    },
+    "chrome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "terminalChrome",
+        "commandPrefix",
+        "statusPrefix",
+        "searchPlaceholder",
+        "blinkCursor"
+      ],
+      "properties": {
+        "terminalChrome": {
+          "type": "boolean"
+        },
+        "commandPrefix": {
+          "type": "string"
+        },
+        "statusPrefix": {
+          "type": "string"
+        },
+        "searchPlaceholder": {
+          "type": "string",
+          "minLength": 1
+        },
+        "blinkCursor": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}
+=== END FILE ===
+
+=== FILE: spec/themes/clean_dark.json ===
+{
+  "schemaVersion": 1,
+  "id": "clean_dark",
+  "displayName": "Clean Dark",
+  "shortCode": "DARK",
+  "mode": "dark",
+  "colors": {
+    "background": "#0B0F17",
+    "surface": "#131926",
+    "surfaceElevated": "#1B2335",
+    "primary": "#60A5FA",
+    "onPrimary": "#0B0F17",
+    "secondary": "#818CF8",
+    "tertiary": "#2DD4BF",
+    "error": "#F87171",
+    "textPrimary": "#F1F5F9",
+    "textMuted": "#94A3B8",
+    "border": "#1E293B",
+    "borderFocus": "#60A5FA"
+  },
+  "islandPalette": {
+    "blue": "#60A5FA",
+    "purple": "#A78BFA",
+    "green": "#4ADE80",
+    "orange": "#FB923C",
+    "red": "#F87171",
+    "cyan": "#22D3EE",
+    "pink": "#F472B6",
+    "yellow": "#FACC15"
+  },
+  "typography": {
+    "family": "sans",
+    "fontStackWeb": "Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+    "fontKeyAndroid": "system_sans",
+    "baseSizePx": 14,
+    "headingWeight": 600,
+    "uppercaseLabels": false
+  },
+  "shape": {
+    "cardRadiusDp": 14,
+    "buttonRadiusDp": 10,
+    "chipRadiusDp": 999,
+    "inputRadiusDp": 10,
+    "widgetOuterRadiusPx": 20,
+    "widgetInnerRadiusPx": 12
+  },
+  "surface": {
+    "style": "elevated",
+    "borderWidthDp": 1,
+    "elevationDp": 2
+  },
+  "density": {
+    "preset": "comfortable",
+    "cardPaddingDp": 14,
+    "listGapDp": 10,
+    "itemMinHeightDp": 44
+  },
+  "chrome": {
+    "terminalChrome": false,
+    "commandPrefix": "",
+    "statusPrefix": "",
+    "searchPlaceholder": "Buscar ilhas, abas e favoritos...",
+    "blinkCursor": false
+  }
+}
+=== END FILE ===
+
+=== FILE: spec/themes/clean_light.json ===
+{
+  "schemaVersion": 1,
+  "id": "clean_light",
+  "displayName": "Clean Light",
+  "shortCode": "LIGHT",
+  "mode": "light",
+  "colors": {
+    "background": "#F8FAFC",
+    "surface": "#FFFFFF",
+    "surfaceElevated": "#F1F5F9",
+    "primary": "#2563EB",
+    "onPrimary": "#FFFFFF",
+    "secondary": "#4F46E5",
+    "tertiary": "#0D9488",
+    "error": "#DC2626",
+    "textPrimary": "#0F172A",
+    "textMuted": "#64748B",
+    "border": "#E2E8F0",
+    "borderFocus": "#2563EB"
+  },
+  "islandPalette": {
+    "blue": "#2563EB",
+    "purple": "#7C3AED",
+    "green": "#16A34A",
+    "orange": "#EA580C",
+    "red": "#DC2626",
+    "cyan": "#0891B2",
+    "pink": "#DB2777",
+    "yellow": "#CA8A04"
+  },
+  "typography": {
+    "family": "sans",
+    "fontStackWeb": "Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+    "fontKeyAndroid": "system_sans",
+    "baseSizePx": 14,
+    "headingWeight": 600,
+    "uppercaseLabels": false
+  },
+  "shape": {
+    "cardRadiusDp": 14,
+    "buttonRadiusDp": 10,
+    "chipRadiusDp": 999,
+    "inputRadiusDp": 10,
+    "widgetOuterRadiusPx": 20,
+    "widgetInnerRadiusPx": 12
+  },
+  "surface": {
+    "style": "elevated",
+    "borderWidthDp": 1,
+    "elevationDp": 2
+  },
+  "density": {
+    "preset": "comfortable",
+    "cardPaddingDp": 14,
+    "listGapDp": 10,
+    "itemMinHeightDp": 44
+  },
+  "chrome": {
+    "terminalChrome": false,
+    "commandPrefix": "",
+    "statusPrefix": "",
+    "searchPlaceholder": "Buscar ilhas, abas e favoritos...",
+    "blinkCursor": false
+  }
+}
+=== END FILE ===
+
+=== FILE: spec/themes/cyber_neon.json ===
+{
+  "schemaVersion": 1,
+  "id": "cyber_neon",
+  "displayName": "Cyber Neon",
+  "shortCode": "CYBER",
+  "mode": "dark",
+  "colors": {
+    "background": "#050B08",
+    "surface": "#0A1410",
+    "surfaceElevated": "#0F1E18",
+    "primary": "#00FF9C",
+    "onPrimary": "#050B08",
+    "secondary": "#00E5FF",
+    "tertiary": "#FF2A85",
+    "error": "#FF3B5C",
+    "textPrimary": "#D9FFE8",
+    "textMuted": "#689F84",
+    "border": "#143326",
+    "borderFocus": "#00FF9C"
+  },
+  "islandPalette": {
+    "blue": "#00B8FF",
+    "purple": "#C084FC",
+    "green": "#00FF9C",
+    "orange": "#FF9F1C",
+    "red": "#FF3B5C",
+    "cyan": "#00E5FF",
+    "pink": "#FF2A85",
+    "yellow": "#FCEE09"
+  },
+  "typography": {
+    "family": "mono",
+    "fontStackWeb": "'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace",
+    "fontKeyAndroid": "jetbrains_mono",
+    "baseSizePx": 13,
+    "headingWeight": 700,
+    "uppercaseLabels": true
+  },
+  "shape": {
+    "cardRadiusDp": 2,
+    "buttonRadiusDp": 2,
+    "chipRadiusDp": 2,
+    "inputRadiusDp": 2,
+    "widgetOuterRadiusPx": 4,
+    "widgetInnerRadiusPx": 2
+  },
+  "surface": {
+    "style": "outlined",
+    "borderWidthDp": 1,
+    "elevationDp": 0
+  },
+  "density": {
+    "preset": "compact",
+    "cardPaddingDp": 10,
+    "listGapDp": 6,
+    "itemMinHeightDp": 36
+  },
+  "chrome": {
+    "terminalChrome": true,
+    "commandPrefix": ">_ ",
+    "statusPrefix": "[SYS] ",
+    "searchPlaceholder": "$ grep -i \"buscar...\"",
+    "blinkCursor": true
+  }
+}
+=== END FILE ===

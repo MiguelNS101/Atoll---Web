@@ -1,0 +1,6 @@
+{
+  "name": "Atoll",
+  "description": "Gerenciador universal offline-first de Ilhas de Abas e Favoritos para Extensão PC e App Android, com sincronização BYOB.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

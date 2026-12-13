@@ -1,0 +1,244 @@
+{
+  "schemaVersion": 1,
+  "trackingParams": [
+    "utm_*",
+    "fbclid",
+    "gclid",
+    "yclid",
+    "mc_cid",
+    "mc_eid",
+    "si",
+    "ref_src",
+    "igshid",
+    "spm",
+    "aff_fcid",
+    "aff_fsk"
+  ],
+  "limits": {
+    "maxTagsPerBookmark": 8,
+    "maxDynamicKeywords": 3,
+    "minKeywordLength": 4,
+    "maxKeywordLength": 15,
+    "minFolderTagLength": 3,
+    "maxFolderTagLength": 18
+  },
+  "defaultFolder": "Geral",
+  "categories": [
+    {
+      "id": "dev_tech",
+      "folderName": "Dev & Tech",
+      "baseTags": ["dev", "tech"],
+      "domains": [
+        "github.com",
+        "gitlab.com",
+        "stackoverflow.com",
+        "developer.android.com",
+        "kotlinlang.org",
+        "npmjs.com",
+        "docker.com",
+        "crates.io",
+        "docs.rs"
+      ],
+      "keywords": [
+        "api",
+        "sdk",
+        "git",
+        "linux",
+        "code",
+        "kotlin",
+        "python",
+        "rust",
+        "docker",
+        "typescript",
+        "react"
+      ]
+    },
+    {
+      "id": "video_media",
+      "folderName": "Vídeo & Mídia",
+      "baseTags": ["video", "midia"],
+      "domains": [
+        "youtube.com",
+        "youtu.be",
+        "twitch.tv",
+        "netflix.com",
+        "spotify.com",
+        "vimeo.com",
+        "crunchyroll.com"
+      ],
+      "keywords": [
+        "video",
+        "stream",
+        "podcast",
+        "playlist",
+        "trailer",
+        "anime"
+      ]
+    },
+    {
+      "id": "cyber_sec",
+      "folderName": "Cyber & Sec",
+      "baseTags": ["cyber", "security"],
+      "domains": [
+        "shodan.io",
+        "exploit-db.com",
+        "hackthebox.com",
+        "tryhackme.com",
+        "owasp.org",
+        "cve.mitre.org"
+      ],
+      "keywords": [
+        "cve",
+        "pentest",
+        "security",
+        "hacking",
+        "ctf",
+        "exploit",
+        "firewall"
+      ]
+    },
+    {
+      "id": "social_forums",
+      "folderName": "Social & Fóruns",
+      "baseTags": ["social", "foruns"],
+      "domains": [
+        "reddit.com",
+        "x.com",
+        "twitter.com",
+        "discord.com",
+        "linkedin.com",
+        "instagram.com",
+        "t.me",
+        "bsky.app"
+      ],
+      "keywords": [
+        "forum",
+        "thread",
+        "comunidade",
+        "post"
+      ]
+    },
+    {
+      "id": "articles_news",
+      "folderName": "Artigos & Notícias",
+      "baseTags": ["artigos", "noticias"],
+      "domains": [
+        "medium.com",
+        "dev.to",
+        "substack.com",
+        "wikipedia.org",
+        "g1.globo.com",
+        "tabnews.com.br",
+        "news.ycombinator.com"
+      ],
+      "keywords": [
+        "tutorial",
+        "guia",
+        "review",
+        "artigo",
+        "noticia",
+        "docs"
+      ]
+    },
+    {
+      "id": "finance_shopping",
+      "folderName": "Finanças & Compras",
+      "baseTags": ["financas", "compras"],
+      "domains": [
+        "amazon.com",
+        "amazon.com.br",
+        "mercadolivre.com.br",
+        "shopee.com.br",
+        "aliexpress.com",
+        "kabum.com.br",
+        "nubank.com.br",
+        "binance.com"
+      ],
+      "keywords": [
+        "preco",
+        "desconto",
+        "cupom",
+        "oferta",
+        "loja",
+        "comprar"
+      ]
+    },
+    {
+      "id": "productivity_ai",
+      "folderName": "Produtividade & AI",
+      "baseTags": ["produtividade", "ai"],
+      "domains": [
+        "chatgpt.com",
+        "openai.com",
+        "claude.ai",
+        "gemini.google.com",
+        "aistudio.google.com",
+        "notion.so",
+        "figma.com",
+        "drive.google.com",
+        "docs.google.com"
+      ],
+      "keywords": [
+        "ai",
+        "llm",
+        "prompt",
+        "gemini",
+        "template",
+        "planilha"
+      ]
+    }
+  ],
+  "stopWords": {
+    "pt": [
+      "como",
+      "para",
+      "com",
+      "sobre",
+      "entre",
+      "mais",
+      "menos",
+      "esse",
+      "essa",
+      "isso",
+      "pelo",
+      "pela",
+      "você",
+      "voce",
+      "tudo",
+      "aqui",
+      "onde",
+      "quando"
+    ],
+    "en": [
+      "with",
+      "from",
+      "that",
+      "this",
+      "have",
+      "your",
+      "about",
+      "into",
+      "what",
+      "when",
+      "where",
+      "best",
+      "guide",
+      "home"
+    ],
+    "technical": [
+      "http",
+      "https",
+      "html",
+      "index",
+      "watch",
+      "page",
+      "view",
+      "article",
+      "item",
+      "post",
+      "default",
+      "null",
+      "undefined"
+    ]
+  }
+}
