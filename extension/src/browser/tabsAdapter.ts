@@ -47,6 +47,7 @@ export interface BrowserTabsAdapter {
   ): Promise<OpenTabsAsGroupResult>;
   focusTab(tabId: number): Promise<void>;
   closeTabsSafely(tabIds: number[]): Promise<void>;
+  captureVisibleTab?(): Promise<string | null>;
 }
 
 export type TabsAdapter = BrowserTabsAdapter;
@@ -121,6 +122,7 @@ export interface BrowserTabEventTarget {
 export interface BrowserWithOptionalTabGroups {
   runtime?: {
     id?: string;
+    getURL?: (path: string) => string;
   };
   windows?: {
     WINDOW_ID_CURRENT?: number;
@@ -131,6 +133,10 @@ export interface BrowserWithOptionalTabGroups {
     update?: (tabId: number, updateProperties: Record<string, unknown>) => Promise<RawBrowserTab>;
     remove?: (tabIds: number | number[]) => Promise<void>;
     group?: (options: { tabIds: number | number[] }) => Promise<number>;
+    captureVisibleTab?: (
+      windowId?: number,
+      options?: { format?: 'jpeg' | 'png'; quality?: number },
+    ) => Promise<string>;
     onCreated?: BrowserTabEventTarget;
     onRemoved?: BrowserTabEventTarget;
     onUpdated?: BrowserTabEventTarget;
@@ -236,6 +242,7 @@ export function createWebPreviewTabsAdapter(): BrowserTabsAdapter {
     closeTabsSafely: async () => {
       // No-op outside extension runtime
     },
+    captureVisibleTab: async () => null,
   };
 }
 
@@ -404,23 +411,58 @@ export function createWebExtensionTabsAdapter(): BrowserTabsAdapter {
       return previewFallback.closeTabsSafely(tabIds);
     }
 
-    if (typeof api.tabs?.query === 'function' && typeof api.tabs?.create === 'function') {
-      const allWindowTabs = await api.tabs.query({ currentWindow: true });
-      const idsToClose = new Set(uniqueIds);
-      const remainingCount = allWindowTabs.filter(
-        (tab) => typeof tab.id === 'number' && !idsToClose.has(tab.id),
-      ).length;
+    let validIdsToClose = uniqueIds;
 
-      if (remainingCount === 0) {
-        // Protect the browser window from closing when all tabs are parked
+    if (typeof api.tabs?.query === 'function') {
+      const allWindowTabs = await api.tabs.query({ currentWindow: true });
+      const openWindowTabIds = new Set(
+        allWindowTabs
+          .map((tab) => tab.id)
+          .filter((id): id is number => typeof id === 'number' && Number.isInteger(id)),
+      );
+
+      validIdsToClose = uniqueIds.filter((id) => openWindowTabIds.has(id));
+      if (validIdsToClose.length === 0) {
+        return;
+      }
+
+      const remainingCount = allWindowTabs.length - validIdsToClose.length;
+      if (remainingCount <= 0 && typeof api.tabs?.create === 'function') {
+        // Protect the browser window from closing, then still close 100% of validIdsToClose
         await api.tabs.create({ active: true });
       }
     }
 
     try {
-      await api.tabs.remove(uniqueIds);
+      await api.tabs.remove(validIdsToClose);
     } catch {
-      // Ignore if some tabs were already closed by the user
+      // Fallback: if batch removal throws (e.g. race with a manually closed tab), close individually
+      for (const id of validIdsToClose) {
+        try {
+          await api.tabs.remove(id);
+        } catch {
+          // Ignore already-closed tab
+        }
+      }
+    }
+  };
+
+  const captureVisibleTab = async (): Promise<string | null> => {
+    const api = getExtensionBrowserApi();
+    if (!api || typeof api.tabs?.captureVisibleTab !== 'function') {
+      return null;
+    }
+
+    try {
+      const dataUrl = await api.tabs.captureVisibleTab(undefined, {
+        format: 'jpeg',
+        quality: 60,
+      });
+      return typeof dataUrl === 'string' && dataUrl.startsWith('data:image/')
+        ? dataUrl
+        : null;
+    } catch {
+      return null;
     }
   };
 
@@ -433,6 +475,7 @@ export function createWebExtensionTabsAdapter(): BrowserTabsAdapter {
     openTabsAsGroup,
     focusTab,
     closeTabsSafely,
+    captureVisibleTab,
   };
 }
 

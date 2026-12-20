@@ -7,6 +7,18 @@ import {
   type SyncAdapter,
 } from '../types';
 
+export type LanEndpointLabel = 'Wi-Fi LAN' | 'Tailscale / Fallback';
+
+export interface LanConnectionStatus {
+  connected: boolean;
+  endpointLabel: LanEndpointLabel | null;
+  activeBaseUrl: string | null;
+}
+
+export interface LanSubscribeOptions {
+  onConnectionChange?: (status: LanConnectionStatus) => void;
+}
+
 export interface LanServerMeta {
   version?: number;
   deviceName?: string;
@@ -39,30 +51,40 @@ export type WebSocketFactory = (url: string) => WebSocketLike;
 export interface LanSyncAdapterOptions {
   fetchImpl?: typeof fetch;
   webSocketFactory?: WebSocketFactory;
+  reconnectDelaysMs?: readonly number[];
   reconnectBaseDelayMs?: number;
   reconnectMaxDelayMs?: number;
+  probeTimeoutMs?: number;
   now?: () => number;
 }
 
 interface LanAdapterConfig {
   baseUrl: string;
+  fallbackUrl?: string;
   pin?: string;
 }
 
-const DEFAULT_RECONNECT_BASE_MS = 1_000;
+export const DEFAULT_LAN_RECONNECT_DELAYS_MS: readonly number[] = [
+  3_000,
+  6_000,
+  15_000,
+  30_000,
+];
+export const DEFAULT_LAN_PROBE_TIMEOUT_MS = 1_500;
+const ENDPOINT_CACHE_TTL_MS = 15_000;
 const DEFAULT_RECONNECT_MAX_MS = 30_000;
 
-function validateAndNormalizeBaseUrl(rawUrl: string): string {
+function validateAndNormalizeUrl(rawUrl: string, fieldName: string): string {
   const trimmed = rawUrl.trim().replace(/\/+$/, '');
   if (!trimmed) {
-    throw new Error('Configuração LAN inválida: campo "baseUrl" é obrigatório.');
+    throw new Error(`Configuração LAN inválida: campo "${fieldName}" é obrigatório.`);
   }
 
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error(`URL do servidor LAN inválida: "${rawUrl}".`);
+    throw new Error(`URL do servidor LAN inválida (${fieldName}): "${rawUrl}".`);
   }
 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -108,37 +130,78 @@ function defaultWebSocketFactory(url: string): WebSocketLike {
 
 /**
  * Local Network / Tailscale SyncAdapter & File Hub client aligned 1:1 with
- * Atoll's `/api/v2/*` server contract (HTTP + WebSocket push + PIN auth).
+ * Atoll's `/api/v2/*` server contract (HTTP + WebSocket push + PIN auth),
+ * with automatic Wi-Fi LAN -> Tailscale fallback and backoff auto-reconnect.
  */
 export class LanSyncAdapter implements SyncAdapter {
   readonly driverId = 'lan' as const;
 
   private readonly fetchImpl: typeof fetch;
   private readonly webSocketFactory: WebSocketFactory;
-  private readonly reconnectBaseDelayMs: number;
+  private readonly reconnectDelaysMs: readonly number[] | null;
+  private readonly reconnectBaseDelayMs: number | null;
   private readonly reconnectMaxDelayMs: number;
+  private readonly probeTimeoutMs: number;
   private readonly now: () => number;
 
   private config: LanAdapterConfig | null = null;
+  private resolvedBaseUrl: string | null = null;
+  private endpointLabel: LanEndpointLabel = 'Wi-Fi LAN';
+  private endpointResolvedAt = 0;
 
   constructor(options: LanSyncAdapterOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
     this.webSocketFactory = options.webSocketFactory ?? defaultWebSocketFactory;
-    this.reconnectBaseDelayMs =
-      options.reconnectBaseDelayMs && options.reconnectBaseDelayMs > 0
-        ? Math.floor(options.reconnectBaseDelayMs)
-        : DEFAULT_RECONNECT_BASE_MS;
+
+    if (options.reconnectDelaysMs && options.reconnectDelaysMs.length > 0) {
+      this.reconnectDelaysMs = options.reconnectDelaysMs.map((d) => Math.max(50, Math.floor(d)));
+      this.reconnectBaseDelayMs = null;
+    } else if (options.reconnectBaseDelayMs && options.reconnectBaseDelayMs > 0) {
+      this.reconnectDelaysMs = null;
+      this.reconnectBaseDelayMs = Math.floor(options.reconnectBaseDelayMs);
+    } else {
+      this.reconnectDelaysMs = DEFAULT_LAN_RECONNECT_DELAYS_MS;
+      this.reconnectBaseDelayMs = null;
+    }
+
     this.reconnectMaxDelayMs =
       options.reconnectMaxDelayMs && options.reconnectMaxDelayMs > 0
         ? Math.floor(options.reconnectMaxDelayMs)
         : DEFAULT_RECONNECT_MAX_MS;
+
+    this.probeTimeoutMs =
+      options.probeTimeoutMs && options.probeTimeoutMs > 0
+        ? Math.floor(options.probeTimeoutMs)
+        : DEFAULT_LAN_PROBE_TIMEOUT_MS;
+
     this.now = options.now ?? (() => Date.now());
   }
 
+  get activeEndpointLabel(): LanEndpointLabel {
+    return this.endpointLabel;
+  }
+
+  get activeBaseUrl(): string | null {
+    return this.resolvedBaseUrl ?? this.config?.baseUrl ?? null;
+  }
+
   async configure(config: Record<string, string>): Promise<void> {
-    const baseUrl = validateAndNormalizeBaseUrl(config.baseUrl ?? '');
+    const baseUrl = validateAndNormalizeUrl(config.baseUrl ?? '', 'baseUrl');
+    const rawFallback = (config.fallbackUrl ?? '').trim();
+    const fallbackUrl =
+      rawFallback.length > 0
+        ? validateAndNormalizeUrl(rawFallback, 'fallbackUrl')
+        : undefined;
     const pin = (config.pin ?? '').trim() || undefined;
-    this.config = { baseUrl, pin };
+
+    this.config = {
+      baseUrl,
+      fallbackUrl: fallbackUrl && fallbackUrl !== baseUrl ? fallbackUrl : undefined,
+      pin,
+    };
+    this.resolvedBaseUrl = baseUrl;
+    this.endpointLabel = 'Wi-Fi LAN';
+    this.endpointResolvedAt = 0;
   }
 
   private requireConfig(): LanAdapterConfig {
@@ -146,6 +209,100 @@ export class LanSyncAdapter implements SyncAdapter {
       throw new Error('LanSyncAdapter não configurado. Chame configure() primeiro.');
     }
     return this.config;
+  }
+
+  private computeReconnectDelay(attempt: number): number {
+    if (this.reconnectDelaysMs && this.reconnectDelaysMs.length > 0) {
+      const idx = Math.min(attempt, this.reconnectDelaysMs.length - 1);
+      return this.reconnectDelaysMs[idx];
+    }
+    const base = this.reconnectBaseDelayMs ?? DEFAULT_LAN_RECONNECT_DELAYS_MS[0];
+    return Math.min(base * Math.pow(2, attempt), this.reconnectMaxDelayMs);
+  }
+
+  private async probeMetaEndpoint(targetBaseUrl: string): Promise<boolean> {
+    const controller =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller
+      ? globalThis.setTimeout(() => {
+          controller.abort();
+        }, this.probeTimeoutMs)
+      : null;
+
+    try {
+      const response = await this.fetchImpl(`${targetBaseUrl}/api/v2/meta`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      return response.ok;
+    } catch {
+      return false;
+    } finally {
+      if (timer !== null) {
+        globalThis.clearTimeout(timer);
+      }
+    }
+  }
+
+  /**
+   * Probes `${baseUrl}/api/v2/meta` with a short timeout (1500ms).
+   * If primary Wi-Fi LAN is unreachable and `fallbackUrl` is configured,
+   * automatically switches to `fallbackUrl` (`Tailscale / Fallback`).
+   */
+  async resolveActiveBaseUrl(forceProbe: boolean = false): Promise<string> {
+    const { baseUrl, fallbackUrl } = this.requireConfig();
+
+    if (!fallbackUrl) {
+      this.resolvedBaseUrl = baseUrl;
+      this.endpointLabel = 'Wi-Fi LAN';
+      return baseUrl;
+    }
+
+    const nowMs = this.now();
+    if (
+      !forceProbe &&
+      this.resolvedBaseUrl &&
+      this.endpointResolvedAt > 0 &&
+      nowMs - this.endpointResolvedAt < ENDPOINT_CACHE_TTL_MS
+    ) {
+      return this.resolvedBaseUrl;
+    }
+
+    const primaryAlive = await this.probeMetaEndpoint(baseUrl);
+    if (primaryAlive) {
+      this.resolvedBaseUrl = baseUrl;
+      this.endpointLabel = 'Wi-Fi LAN';
+      this.endpointResolvedAt = this.now();
+      return baseUrl;
+    }
+
+    this.resolvedBaseUrl = fallbackUrl;
+    this.endpointLabel = 'Tailscale / Fallback';
+    this.endpointResolvedAt = this.now();
+    return fallbackUrl;
+  }
+
+  private async fetchWithActiveEndpoint(
+    path: string,
+    init: RequestInit,
+    forceProbe: boolean = false,
+  ): Promise<Response> {
+    const config = this.requireConfig();
+    const initialBaseUrl = await this.resolveActiveBaseUrl(forceProbe);
+
+    try {
+      return await this.fetchImpl(`${initialBaseUrl}${path}`, init);
+    } catch (err) {
+      // If cached Wi-Fi LAN fails mid-session and fallbackUrl exists, fail over once immediately
+      if (config.fallbackUrl && initialBaseUrl === config.baseUrl) {
+        this.resolvedBaseUrl = config.fallbackUrl;
+        this.endpointLabel = 'Tailscale / Fallback';
+        this.endpointResolvedAt = this.now();
+        return this.fetchImpl(`${config.fallbackUrl}${path}`, init);
+      }
+      throw err;
+    }
   }
 
   private buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -157,12 +314,15 @@ export class LanSyncAdapter implements SyncAdapter {
     return headers;
   }
 
-  async getServerMeta(): Promise<LanServerMeta> {
-    const { baseUrl } = this.requireConfig();
-    const response = await this.fetchImpl(`${baseUrl}/api/v2/meta`, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    });
+  async getServerMeta(forceProbe: boolean = false): Promise<LanServerMeta> {
+    const response = await this.fetchWithActiveEndpoint(
+      '/api/v2/meta',
+      {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      },
+      forceProbe,
+    );
 
     if (!response.ok) {
       const msg = await readLanError(response);
@@ -179,11 +339,12 @@ export class LanSyncAdapter implements SyncAdapter {
   async testConnection(): Promise<ConnectionTestResult> {
     const startedAt = this.now();
     try {
-      const { baseUrl } = this.requireConfig();
-      const meta = await this.getServerMeta();
+      const meta = await this.getServerMeta(true);
+      const activeBaseUrl = this.resolvedBaseUrl ?? this.requireConfig().baseUrl;
+      const endpointSuffix = this.config?.fallbackUrl ? ` (${this.endpointLabel})` : '';
 
       if (meta.pinRequired) {
-        const verifyRes = await this.fetchImpl(`${baseUrl}/api/v2/auth/verify`, {
+        const verifyRes = await this.fetchImpl(`${activeBaseUrl}/api/v2/auth/verify`, {
           method: 'POST',
           headers: this.buildAuthHeaders({ Accept: 'application/json' }),
         });
@@ -199,8 +360,8 @@ export class LanSyncAdapter implements SyncAdapter {
           ok: true,
           latencyMs,
           message: meta.deviceName
-            ? `Conectado a ${meta.deviceName} (PIN verificado).`
-            : 'Conectado ao servidor LAN (PIN verificado).',
+            ? `Conectado a ${meta.deviceName}${endpointSuffix} (PIN verificado).`
+            : `Conectado ao servidor LAN${endpointSuffix} (PIN verificado).`,
         };
       }
 
@@ -209,8 +370,8 @@ export class LanSyncAdapter implements SyncAdapter {
         ok: true,
         latencyMs,
         message: meta.deviceName
-          ? `Conectado a ${meta.deviceName}.`
-          : 'Conectado ao servidor LAN com sucesso.',
+          ? `Conectado a ${meta.deviceName}${endpointSuffix}.`
+          : `Conectado ao servidor LAN${endpointSuffix} com sucesso.`,
       };
     } catch (err) {
       const latencyMs = Math.max(0, this.now() - startedAt);
@@ -227,8 +388,7 @@ export class LanSyncAdapter implements SyncAdapter {
       return;
     }
 
-    const { baseUrl } = this.requireConfig();
-    const response = await this.fetchImpl(`${baseUrl}/api/v2/sync/push`, {
+    const response = await this.fetchWithActiveEndpoint('/api/v2/sync/push', {
       method: 'POST',
       headers: this.buildAuthHeaders({
         'Content-Type': 'application/json',
@@ -244,9 +404,8 @@ export class LanSyncAdapter implements SyncAdapter {
   }
 
   async pullDeltas(sinceCursor: string | null): Promise<PullResult> {
-    const { baseUrl } = this.requireConfig();
     const since = encodeURIComponent(sinceCursor ?? '0');
-    const response = await this.fetchImpl(`${baseUrl}/api/v2/sync/pull?since=${since}`, {
+    const response = await this.fetchWithActiveEndpoint(`/api/v2/sync/pull?since=${since}`, {
       method: 'GET',
       headers: this.buildAuthHeaders({ Accept: 'application/json' }),
     });
@@ -269,12 +428,13 @@ export class LanSyncAdapter implements SyncAdapter {
     };
   }
 
-  subscribe(onRemoteChange: (records: SyncRecord[]) => void): () => void {
-    const { baseUrl, pin } = this.requireConfig();
-    const wsBase = toWebSocketBaseUrl(baseUrl);
-    const wsUrl = pin
-      ? `${wsBase}/api/v2/ws?pin=${encodeURIComponent(pin)}`
-      : `${wsBase}/api/v2/ws`;
+  subscribe(
+    onRemoteChange: (records: SyncRecord[]) => void,
+    options?: LanSubscribeOptions,
+  ): () => void {
+    const config = this.requireConfig();
+    const { pin } = config;
+    const onConnectionChange = options?.onConnectionChange;
 
     let closed = false;
     let attempt = 0;
@@ -293,28 +453,35 @@ export class LanSyncAdapter implements SyncAdapter {
         return;
       }
       clearReconnectTimer();
-      const delay = Math.min(
-        this.reconnectBaseDelayMs * Math.pow(2, attempt),
-        this.reconnectMaxDelayMs,
-      );
+      const delay = this.computeReconnectDelay(attempt);
       attempt += 1;
       reconnectTimer = globalThis.setTimeout(() => {
         reconnectTimer = null;
         if (!closed) {
-          connect();
+          void resolveAndConnect(true);
         }
       }, delay);
     };
 
-    const connect = () => {
+    const openSocketForBaseUrl = (targetBaseUrl: string) => {
       if (closed) {
         return;
       }
+
+      const wsBase = toWebSocketBaseUrl(targetBaseUrl);
+      const wsUrl = pin
+        ? `${wsBase}/api/v2/ws?pin=${encodeURIComponent(pin)}`
+        : `${wsBase}/api/v2/ws`;
 
       let ws: WebSocketLike;
       try {
         ws = this.webSocketFactory(wsUrl);
       } catch {
+        onConnectionChange?.({
+          connected: false,
+          endpointLabel: this.endpointLabel,
+          activeBaseUrl: targetBaseUrl,
+        });
         scheduleReconnect();
         return;
       }
@@ -322,7 +489,15 @@ export class LanSyncAdapter implements SyncAdapter {
       socket = ws;
 
       ws.onopen = () => {
+        if (closed) {
+          return;
+        }
         attempt = 0;
+        onConnectionChange?.({
+          connected: true,
+          endpointLabel: this.endpointLabel,
+          activeBaseUrl: targetBaseUrl,
+        });
       };
 
       ws.onmessage = (event) => {
@@ -351,12 +526,43 @@ export class LanSyncAdapter implements SyncAdapter {
           socket = null;
         }
         if (!closed) {
+          onConnectionChange?.({
+            connected: false,
+            endpointLabel: this.endpointLabel,
+            activeBaseUrl: targetBaseUrl,
+          });
           scheduleReconnect();
         }
       };
     };
 
-    connect();
+    const resolveAndConnect = async (forceProbe: boolean) => {
+      if (closed) {
+        return;
+      }
+      try {
+        const activeUrl = await this.resolveActiveBaseUrl(forceProbe);
+        if (!closed) {
+          openSocketForBaseUrl(activeUrl);
+        }
+      } catch {
+        if (!closed) {
+          onConnectionChange?.({
+            connected: false,
+            endpointLabel: this.endpointLabel,
+            activeBaseUrl: this.activeBaseUrl,
+          });
+          scheduleReconnect();
+        }
+      }
+    };
+
+    // Fast synchronous path when no fallbackUrl is configured; async probe when fallbackUrl exists
+    if (!config.fallbackUrl) {
+      openSocketForBaseUrl(config.baseUrl);
+    } else {
+      void resolveAndConnect(true);
+    }
 
     return () => {
       closed = true;
@@ -374,8 +580,7 @@ export class LanSyncAdapter implements SyncAdapter {
   }
 
   async fetchE2eeMeta(): Promise<E2eeMeta | null> {
-    const { baseUrl } = this.requireConfig();
-    const response = await this.fetchImpl(`${baseUrl}/api/v2/sync/e2ee-meta`, {
+    const response = await this.fetchWithActiveEndpoint('/api/v2/sync/e2ee-meta', {
       method: 'GET',
       headers: this.buildAuthHeaders({ Accept: 'application/json' }),
     });
@@ -413,8 +618,7 @@ export class LanSyncAdapter implements SyncAdapter {
   }
 
   async saveE2eeMeta(meta: E2eeMeta, nowMs: number = this.now()): Promise<void> {
-    const { baseUrl } = this.requireConfig();
-    const response = await this.fetchImpl(`${baseUrl}/api/v2/sync/e2ee-meta`, {
+    const response = await this.fetchWithActiveEndpoint('/api/v2/sync/e2ee-meta', {
       method: 'PUT',
       headers: this.buildAuthHeaders({
         'Content-Type': 'application/json',
@@ -445,7 +649,7 @@ export class LanSyncAdapter implements SyncAdapter {
   }
 
   exportPairingConfig(): PairingPayload {
-    const { baseUrl } = this.requireConfig();
+    const { baseUrl, fallbackUrl } = this.requireConfig();
 
     // SECURITY: NEVER include PIN or E2EE passphrase
     return {
@@ -453,6 +657,7 @@ export class LanSyncAdapter implements SyncAdapter {
       driver: 'lan',
       config: {
         baseUrl,
+        ...(fallbackUrl ? { fallbackUrl } : {}),
       },
     };
   }
@@ -462,8 +667,7 @@ export class LanSyncAdapter implements SyncAdapter {
   // ---------------------------------------------------------------------------
 
   async listFiles(): Promise<TransferFileMeta[]> {
-    const { baseUrl } = this.requireConfig();
-    const response = await this.fetchImpl(`${baseUrl}/api/v2/files`, {
+    const response = await this.fetchWithActiveEndpoint('/api/v2/files', {
       method: 'GET',
       headers: this.buildAuthHeaders({ Accept: 'application/json' }),
     });
@@ -484,7 +688,6 @@ export class LanSyncAdapter implements SyncAdapter {
   }
 
   async uploadFile(file: UploadFileInput): Promise<void> {
-    const { baseUrl } = this.requireConfig();
     const trimmedName = file.name.trim();
     if (!trimmedName) {
       throw new Error('Nome do arquivo não pode ser vazio.');
@@ -499,7 +702,7 @@ export class LanSyncAdapter implements SyncAdapter {
       bodyPayload = file.data;
     }
 
-    const response = await this.fetchImpl(`${baseUrl}/api/v2/upload`, {
+    const response = await this.fetchWithActiveEndpoint('/api/v2/upload', {
       method: 'POST',
       headers: this.buildAuthHeaders({
         'x-file-name': encodeURIComponent(trimmedName),
@@ -515,9 +718,8 @@ export class LanSyncAdapter implements SyncAdapter {
   }
 
   async downloadFile(fileName: string): Promise<Uint8Array> {
-    const { baseUrl } = this.requireConfig();
-    const response = await this.fetchImpl(
-      `${baseUrl}/api/v2/download?file=${encodeURIComponent(fileName)}`,
+    const response = await this.fetchWithActiveEndpoint(
+      `/api/v2/download?file=${encodeURIComponent(fileName)}`,
       {
         method: 'GET',
         headers: this.buildAuthHeaders(),
@@ -534,9 +736,8 @@ export class LanSyncAdapter implements SyncAdapter {
   }
 
   async deleteFile(fileName: string): Promise<void> {
-    const { baseUrl } = this.requireConfig();
-    const response = await this.fetchImpl(
-      `${baseUrl}/api/v2/files?file=${encodeURIComponent(fileName)}`,
+    const response = await this.fetchWithActiveEndpoint(
+      `/api/v2/files?file=${encodeURIComponent(fileName)}`,
       {
         method: 'DELETE',
         headers: this.buildAuthHeaders(),

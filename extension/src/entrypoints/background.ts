@@ -1,16 +1,51 @@
+import {
+  TabPreviewTracker,
+  type TrackedTabMeta,
+} from '../browser/tabPreviewTracker';
+import { atollDb } from '../db/atollDb';
+import {
+  compressThumbnailToBlob,
+  saveLocalThumbnail,
+  THUMBNAIL_MAX_WIDTH,
+  THUMBNAIL_WEBP_QUALITY,
+} from '../db/thumbnailCache';
+
+interface BackgroundBrowserApi {
+  sidePanel?: {
+    setPanelBehavior?: (options: { openPanelOnActionClick: boolean }) => Promise<void>;
+  };
+  tabs?: {
+    get?: (tabId: number) => Promise<TrackedTabMeta>;
+    captureVisibleTab?: (
+      windowId?: number,
+      options?: { format?: 'jpeg' | 'png'; quality?: number },
+    ) => Promise<string>;
+    onUpdated?: {
+      addListener: (
+        cb: (tabId: number, changeInfo: { status?: string; url?: string }, tab: TrackedTabMeta) => void,
+      ) => void;
+    };
+    onRemoved?: {
+      addListener: (cb: (tabId: number) => void) => void;
+    };
+    onActivated?: {
+      addListener: (cb: (activeInfo: { tabId: number; windowId?: number }) => void) => void;
+    };
+  };
+  windows?: {
+    onFocusChanged?: {
+      addListener: (cb: (windowId: number) => void) => void;
+    };
+  };
+}
+
 export default defineBackground(() => {
+  const api = browser as unknown as BackgroundBrowserApi;
+
   const configureSidePanel = async (): Promise<void> => {
     try {
-      const sidePanelApi = (
-        browser as unknown as {
-          sidePanel?: {
-            setPanelBehavior?: (options: { openPanelOnActionClick: boolean }) => Promise<void>;
-          };
-        }
-      ).sidePanel;
-
-      if (sidePanelApi?.setPanelBehavior) {
-        await sidePanelApi.setPanelBehavior({ openPanelOnActionClick: true });
+      if (api.sidePanel?.setPanelBehavior) {
+        await api.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
       }
     } catch {
       // Ignore on browsers without sidePanel API (e.g. Firefox uses sidebar_action)
@@ -28,4 +63,55 @@ export default defineBackground(() => {
       void configureSidePanel();
     });
   }
+
+  // Event-driven, zero-RAM local preview capture:
+  // "Entrou, carregou e saiu = salvou; não recarregou = mantém o mesmo."
+  const previewTracker = new TabPreviewTracker({
+    captureVisibleTab: async (windowId?: number) => {
+      if (typeof api.tabs?.captureVisibleTab !== 'function') {
+        return null;
+      }
+      try {
+        const dataUrl = await api.tabs.captureVisibleTab(windowId, {
+          format: 'jpeg',
+          quality: 60,
+        });
+        return typeof dataUrl === 'string' && dataUrl.startsWith('data:image/')
+          ? dataUrl
+          : null;
+      } catch {
+        return null;
+      }
+    },
+    compressToBlob: (rawDataUrl: string) =>
+      compressThumbnailToBlob(rawDataUrl, THUMBNAIL_MAX_WIDTH, THUMBNAIL_WEBP_QUALITY),
+    saveThumbnail: (canonicalUrl: string, blob: Blob) =>
+      saveLocalThumbnail(atollDb, canonicalUrl, blob),
+    getTab: async (tabId: number) => {
+      if (typeof api.tabs?.get !== 'function') {
+        return null;
+      }
+      try {
+        return await api.tabs.get(tabId);
+      } catch {
+        return null;
+      }
+    },
+  });
+
+  api.tabs?.onUpdated?.addListener((tabId, changeInfo, tab) => {
+    previewTracker.handleTabUpdated(tabId, changeInfo, tab);
+  });
+
+  api.tabs?.onRemoved?.addListener((tabId) => {
+    previewTracker.handleTabRemoved(tabId);
+  });
+
+  api.tabs?.onActivated?.addListener((activeInfo) => {
+    void previewTracker.handleTabActivated(activeInfo);
+  });
+
+  api.windows?.onFocusChanged?.addListener((windowId) => {
+    void previewTracker.handleWindowFocusChanged(windowId);
+  });
 });

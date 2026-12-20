@@ -371,7 +371,7 @@ export function SyncSettingsCard() {
             <>
               <div className="flex flex-col gap-1">
                 <label className="atoll-label text-[11px] text-text-muted">
-                  URL do servidor (LAN / Tailscale)
+                  Endereço Wi-Fi (principal)
                 </label>
                 <input
                   type="url"
@@ -379,6 +379,18 @@ export function SyncSettingsCard() {
                   placeholder="http://192.168.1.50:8080"
                   value={draft.baseUrl ?? ''}
                   onChange={(e) => updateField('baseUrl', e.target.value)}
+                  className="w-full rounded-input border border-border bg-bg px-2.5 py-1.5 text-xs text-text-primary placeholder:text-text-muted focus-visible:border-border-focus focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <label className="atoll-label text-[11px] text-text-muted">
+                  Endereço Tailscale (fallback opcional)
+                </label>
+                <input
+                  type="url"
+                  placeholder="http://100.x.y.z:8080"
+                  value={draft.fallbackUrl ?? ''}
+                  onChange={(e) => updateField('fallbackUrl', e.target.value)}
                   className="w-full rounded-input border border-border bg-bg px-2.5 py-1.5 text-xs text-text-primary placeholder:text-text-muted focus-visible:border-border-focus focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
                 />
               </div>

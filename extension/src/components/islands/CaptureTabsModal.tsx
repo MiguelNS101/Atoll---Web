@@ -11,7 +11,9 @@ import {
   type CapturedTabBucket,
 } from '../../core/browserGroupCapture';
 import type { ColorToken, Island } from '../../core/types';
+import { normalizeUrl } from '../../core/urlNormalizer';
 import { atollDb } from '../../db/atollDb';
+import { captureActiveTabThumbnailInBackground } from '../../db/thumbnailCache';
 import {
   captureAndParkTabsUseCase,
   captureGroupedTabsUseCase,
@@ -289,6 +291,17 @@ export function CaptureTabsModal({
       return;
     }
 
+    const triggerActiveTabThumbnailCapture = async () => {
+      const activeCapturedTab = selectedTabs.find((tab) => tab.active);
+      if (!activeCapturedTab) return;
+      try {
+        const canonical = normalizeUrl(activeCapturedTab.url).canonicalUrl;
+        await captureActiveTabThumbnailInBackground(atollDb, canonical, adapter);
+      } catch {
+        // Never stall or fail tab capture if thumbnail capture fails
+      }
+    };
+
     if (captureMode === 'separate') {
       const preparedBuckets: Array<{
         name: string;
@@ -321,6 +334,7 @@ export function CaptureTabsModal({
 
       setSubmitting(true);
       try {
+        await triggerActiveTabThumbnailCapture();
         const result = await captureGroupedTabsUseCase(atollDb, adapter, {
           buckets: preparedBuckets,
           closeAfterSave,
@@ -352,6 +366,7 @@ export function CaptureTabsModal({
 
     setSubmitting(true);
     try {
+      await triggerActiveTabThumbnailCapture();
       const result = await captureAndParkTabsUseCase(atollDb, adapter, {
         ...(destinationMode === 'new'
           ? {

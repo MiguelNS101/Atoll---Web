@@ -12,12 +12,14 @@ import {
   Palette,
   Search,
   Sparkles,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { useRef, useState, type ChangeEvent } from 'react';
 import { downloadTextFile, readFileAsText } from '../../browser/fileIo';
 import { atollDb } from '../../db/atollDb';
+import { clearLocalThumbnailCache } from '../../db/thumbnailCache';
 import {
   exportBackupJsonV2UseCase,
   exportNetscapeHtmlUseCase,
@@ -25,13 +27,19 @@ import {
   importNetscapeHtmlUseCase,
   runSmartOrganizerUseCase,
 } from '../../db/useCases/maintenance';
+import type { ExtensionUpdateCheckResult } from '../../core/releaseUpdater';
 import { useTheme } from '../../theme/ThemeProvider';
 import type { AtollThemePack } from '../../theme/themeRegistry';
 import { SyncSettingsCard } from './SyncSettingsCard';
+import { UpdateSettingsCard } from './UpdateSettingsCard';
 
 interface SettingsViewProps {
   deviceId: string;
   onOpenOnboarding: () => void;
+  updateRepo: string;
+  updateInfo: ExtensionUpdateCheckResult | null;
+  checkingUpdate: boolean;
+  onCheckUpdateNow: (repoSlug: string) => Promise<void>;
 }
 
 interface StatusBanner {
@@ -61,7 +69,14 @@ function formatDeviceIdShort(id: string): string {
   return `${id.slice(0, 8)}…${id.slice(-6)}`;
 }
 
-export function SettingsView({ deviceId, onOpenOnboarding }: SettingsViewProps) {
+export function SettingsView({
+  deviceId,
+  onOpenOnboarding,
+  updateRepo,
+  updateInfo,
+  checkingUpdate,
+  onCheckUpdateNow,
+}: SettingsViewProps) {
   const { theme, themeId, setThemeId, themes } = useTheme();
 
   const [onlyPending, setOnlyPending] = useState<boolean>(true);
@@ -70,16 +85,19 @@ export function SettingsView({ deviceId, onOpenOnboarding }: SettingsViewProps) 
   const [copiedDeviceId, setCopiedDeviceId] = useState<boolean>(false);
   const [banner, setBanner] = useState<StatusBanner | null>(null);
 
+  const [clearingPreviews, setClearingPreviews] = useState<boolean>(false);
+
   const htmlInputRef = useRef<HTMLInputElement | null>(null);
   const jsonInputRef = useRef<HTMLInputElement | null>(null);
 
   const stats = useLiveQuery(
     async () => {
-      const [islands, islandTabs, bookmarks, outboxCount] = await Promise.all([
+      const [islands, islandTabs, bookmarks, outboxCount, thumbnailsCount] = await Promise.all([
         atollDb.islands.toArray(),
         atollDb.islandTabs.toArray(),
         atollDb.bookmarks.toArray(),
         atollDb.syncOutbox.count(),
+        atollDb.tabThumbnails.count(),
       ]);
 
       const activeIslands = islands.filter((i) => i.deletedAt === null);
@@ -98,6 +116,7 @@ export function SettingsView({ deviceId, onOpenOnboarding }: SettingsViewProps) 
         bookmarksCount: activeBookmarks.length,
         pendingSmartCount,
         outboxCount,
+        thumbnailsCount,
       };
     },
     [],
@@ -107,8 +126,29 @@ export function SettingsView({ deviceId, onOpenOnboarding }: SettingsViewProps) 
       bookmarksCount: 0,
       pendingSmartCount: 0,
       outboxCount: 0,
+      thumbnailsCount: 0,
     },
   );
+
+  const handleClearPreviewCache = async () => {
+    if (clearingPreviews || stats.thumbnailsCount === 0) return;
+    setClearingPreviews(true);
+    setBanner(null);
+    try {
+      await clearLocalThumbnailCache(atollDb);
+      setBanner({
+        tone: 'info',
+        message: 'Cache local de previews limpo. Nenhum dado sincronizado foi alterado.',
+      });
+    } catch {
+      setBanner({
+        tone: 'error',
+        message: 'Não foi possível limpar o cache local de previews.',
+      });
+    } finally {
+      setClearingPreviews(false);
+    }
+  };
 
   const handleRunSmartOrganizer = async () => {
     if (organizerRunning) return;
@@ -561,7 +601,15 @@ export function SettingsView({ deviceId, onOpenOnboarding }: SettingsViewProps) 
         </div>
       </article>
 
-      {/* Card 4: System, Telemetry & Guide */}
+      {/* Card 4: Updates (GitHub Releases) */}
+      <UpdateSettingsCard
+        repoSlug={updateRepo}
+        updateInfo={updateInfo}
+        checking={checkingUpdate}
+        onCheckNow={onCheckUpdateNow}
+      />
+
+      {/* Card 5: System, Telemetry & Guide */}
       <article className="atoll-card flex flex-col gap-list-gap rounded-card border border-border bg-surface p-card">
         <div className="flex items-center justify-between gap-2">
           <h2 className="atoll-heading atoll-label text-xs text-text-primary">
@@ -625,6 +673,17 @@ export function SettingsView({ deviceId, onOpenOnboarding }: SettingsViewProps) 
             )}
           </button>
         </div>
+
+        <button
+          type="button"
+          disabled={clearingPreviews || stats.thumbnailsCount === 0}
+          onClick={() => void handleClearPreviewCache()}
+          className="atoll-label inline-flex min-h-[34px] w-full items-center justify-center gap-1.5 rounded-btn border border-border bg-bg px-3 py-1.5 text-xs text-text-muted transition-colors hover:border-border-focus hover:text-text-primary disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
+        >
+          <Trash2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          Limpar cache local de previews ({stats.thumbnailsCount}{' '}
+          {stats.thumbnailsCount === 1 ? 'imagem' : 'imagens'})
+        </button>
 
         <button
           type="button"

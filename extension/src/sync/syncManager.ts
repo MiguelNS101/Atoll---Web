@@ -2,7 +2,7 @@ import type { PairingPayload, SyncRecord } from '../core/types';
 import type { AtollDatabase } from '../db/atollDb';
 import { createSyncAdapter, decodePairingUri, encodePairingUri } from './adapterFactory';
 import { GistAdapter, type CreateVaultGistResult } from './adapters/gistAdapter';
-import { LanSyncAdapter } from './adapters/lanSyncAdapter';
+import { LanSyncAdapter, type LanEndpointLabel } from './adapters/lanSyncAdapter';
 import {
   createE2eeMeta,
   PBKDF2_ITERATIONS,
@@ -35,6 +35,8 @@ export interface SyncManagerState {
   e2eeEnabled: boolean;
   e2eeUnlocked: boolean;
   realtimeConnected: boolean;
+  lanOnline: boolean;
+  lanEndpointLabel: LanEndpointLabel | null;
   isConfigured: boolean;
 }
 
@@ -70,6 +72,8 @@ function createInitialState(): SyncManagerState {
     e2eeEnabled: false,
     e2eeUnlocked: false,
     realtimeConnected: false,
+    lanOnline: false,
+    lanEndpointLabel: null,
     isConfigured: false,
   };
 }
@@ -106,6 +110,7 @@ export class SyncManager {
   private engine: SyncEngine | null = null;
   private cachedLanAdapter: LanSyncAdapter | null = null;
   private realtimeUnsubscribe: (() => void) | null = null;
+  private syncInFlight: Promise<SyncRunReport | null> | null = null;
 
   private readonly listeners = new Set<(state: SyncManagerState) => void>();
 
@@ -237,6 +242,9 @@ export class SyncManager {
       e2eeEnabled: this.settings.e2eeEnabled,
       e2eeUnlocked: this.settings.e2eeEnabled && this.cryptoKey !== null,
       realtimeConnected: false,
+      lanOnline: false,
+      lanEndpointLabel:
+        this.adapter instanceof LanSyncAdapter ? this.adapter.activeEndpointLabel : null,
       isConfigured,
     });
 
@@ -256,6 +264,9 @@ export class SyncManager {
       lastError: null,
       isConfigured,
       realtimeConnected: false,
+      lanOnline: false,
+      lanEndpointLabel:
+        this.adapter instanceof LanSyncAdapter ? this.adapter.activeEndpointLabel : null,
     });
 
     return this.getState();
@@ -285,6 +296,9 @@ export class SyncManager {
       lastError: null,
       isConfigured,
       realtimeConnected: false,
+      lanOnline: false,
+      lanEndpointLabel:
+        this.adapter instanceof LanSyncAdapter ? this.adapter.activeEndpointLabel : null,
     });
 
     return this.getState();
@@ -325,15 +339,26 @@ export class SyncManager {
 
     try {
       const result = await this.adapter.testConnection();
+      const lanPatch: Partial<SyncManagerState> =
+        this.adapter instanceof LanSyncAdapter
+          ? {
+              lanOnline: result.ok,
+              lanEndpointLabel: this.adapter.activeEndpointLabel,
+            }
+          : {};
+
       if (!result.ok && result.error) {
-        this.emit({ lastError: result.error });
+        this.emit({ lastError: result.error, ...lanPatch });
       } else if (result.ok) {
-        this.emit({ lastError: null });
+        this.emit({ lastError: null, ...lanPatch });
       }
       return result;
     } catch (err) {
       const error = toFriendlyError(err);
-      this.emit({ lastError: error });
+      this.emit({
+        lastError: error,
+        ...(this.adapter instanceof LanSyncAdapter ? { lanOnline: false } : {}),
+      });
       return { ok: false, error };
     }
   }
@@ -424,6 +449,7 @@ export class SyncManager {
       e2eeUnlocked: false,
       status: this.settings.e2eeEnabled ? 'locked' : 'idle',
       realtimeConnected: false,
+      lanOnline: false,
     });
   }
 
@@ -444,6 +470,7 @@ export class SyncManager {
       status: 'idle',
       lastError: null,
       realtimeConnected: false,
+      lanOnline: false,
     });
   }
 
@@ -462,29 +489,53 @@ export class SyncManager {
       return null;
     }
 
-    this.emit({
-      status: 'syncing',
-      lastError: null,
-    });
+    if (this.syncInFlight) {
+      return this.syncInFlight;
+    }
 
-    try {
-      const nowMs = this.now();
-      const report = await this.engine.syncOnce(nowMs);
+    let runPromise: Promise<SyncRunReport | null> | null = null;
+    runPromise = (async (): Promise<SyncRunReport | null> => {
       this.emit({
-        status: 'synced',
-        lastSyncAt: nowMs,
-        lastReport: report,
+        status: 'syncing',
         lastError: null,
       });
-      return report;
-    } catch (err) {
-      const error = toFriendlyError(err);
-      this.emit({
-        status: 'error',
-        lastError: error,
-      });
-      return null;
-    }
+
+      try {
+        const nowMs = this.now();
+        const report = await this.engine!.syncOnce(nowMs);
+        const lanPatch: Partial<SyncManagerState> =
+          this.adapter instanceof LanSyncAdapter
+            ? {
+                lanOnline: true,
+                lanEndpointLabel: this.adapter.activeEndpointLabel,
+              }
+            : {};
+
+        this.emit({
+          status: 'synced',
+          lastSyncAt: nowMs,
+          lastReport: report,
+          lastError: null,
+          ...lanPatch,
+        });
+        return report;
+      } catch (err) {
+        const error = toFriendlyError(err);
+        this.emit({
+          status: 'error',
+          lastError: error,
+          ...(this.adapter instanceof LanSyncAdapter ? { lanOnline: false } : {}),
+        });
+        return null;
+      } finally {
+        if (this.syncInFlight === runPromise) {
+          this.syncInFlight = null;
+        }
+      }
+    })();
+
+    this.syncInFlight = runPromise;
+    return runPromise;
   }
 
   startRealtime(): boolean {
@@ -498,7 +549,7 @@ export class SyncManager {
     this.stopRealtime();
 
     const engineRef = this.engine;
-    const unsubscribe = this.adapter.subscribe((records: SyncRecord[]) => {
+    const handleRemoteRecords = (records: SyncRecord[]) => {
       if (this.settings.e2eeEnabled && !this.cryptoKey) {
         return;
       }
@@ -519,11 +570,52 @@ export class SyncManager {
             lastError: toFriendlyError(err),
           });
         });
-    });
+    };
 
+    if (this.adapter instanceof LanSyncAdapter) {
+      const lanAdapter = this.adapter;
+      const unsubscribe = lanAdapter.subscribe(handleRemoteRecords, {
+        onConnectionChange: (conn) => {
+          if (conn.connected) {
+            this.emit({
+              realtimeConnected: true,
+              lanOnline: true,
+              lanEndpointLabel: conn.endpointLabel,
+              lastError: null,
+            });
+            // Silent flush as soon as the phone server comes online / reconnects
+            if (!this.settings.e2eeEnabled || this.cryptoKey) {
+              void this.syncNow();
+            }
+          } else {
+            this.emit({
+              realtimeConnected: false,
+              lanOnline: false,
+              lanEndpointLabel: conn.endpointLabel,
+            });
+          }
+        },
+      });
+      this.realtimeUnsubscribe = unsubscribe;
+      return true;
+    }
+
+    const unsubscribe = this.adapter.subscribe(handleRemoteRecords);
     this.realtimeUnsubscribe = unsubscribe;
     this.emit({ realtimeConnected: true });
     return true;
+  }
+
+  /**
+   * Forces a fresh LAN endpoint probe + WebSocket reconnect (when using LAN)
+   * and immediately runs a sync cycle.
+   */
+  async reconnectAndSync(): Promise<SyncRunReport | null> {
+    if (this.settings.activeDriver === 'lan' && this.adapter instanceof LanSyncAdapter) {
+      await this.adapter.resolveActiveBaseUrl(true);
+      this.startRealtime();
+    }
+    return this.syncNow();
   }
 
   stopRealtime(): void {
@@ -536,8 +628,8 @@ export class SyncManager {
         // Ignore cleanup errors
       }
     }
-    if (this.state.realtimeConnected) {
-      this.emit({ realtimeConnected: false });
+    if (this.state.realtimeConnected || this.state.lanOnline) {
+      this.emit({ realtimeConnected: false, lanOnline: false });
     }
   }
 
@@ -577,6 +669,9 @@ export class SyncManager {
       lastError: null,
       isConfigured,
       realtimeConnected: false,
+      lanOnline: false,
+      lanEndpointLabel:
+        this.adapter instanceof LanSyncAdapter ? this.adapter.activeEndpointLabel : null,
     });
 
     return payload;

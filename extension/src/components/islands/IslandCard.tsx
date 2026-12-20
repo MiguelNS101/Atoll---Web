@@ -4,9 +4,12 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Copy,
+  Download,
   ExternalLink,
   FolderInput,
   Globe,
+  GripVertical,
   Pencil,
   Pin,
   PinOff,
@@ -14,14 +17,25 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState, type DragEvent } from 'react';
+import { downloadTextFile } from '../../browser/fileIo';
 import {
   webExtensionTabsAdapter,
   type BrowserTabsAdapter,
 } from '../../browser/tabsAdapter';
+import {
+  exportIslandsJson,
+  slugifyIslandFilename,
+} from '../../core/islandsTransfer';
 import { sanitizeFolderSegment } from '../../core/netscapeHtml';
 import type { ColorToken, IslandTab } from '../../core/types';
+import { normalizeUrl } from '../../core/urlNormalizer';
 import { atollDb } from '../../db/atollDb';
+import type { IslandsViewMode } from '../../db/localSettings';
+import {
+  captureActiveTabThumbnailInBackground,
+  getBrowserFaviconUrl,
+} from '../../db/thumbnailCache';
 import { promoteIslandToFolderUseCase } from '../../db/useCases/islandBookmarkBridge';
 import {
   addTabToIslandUseCase,
@@ -33,37 +47,132 @@ import {
   updateIslandUseCase,
 } from '../../db/useCases/islands';
 import type { IslandWithTabs } from '../../hooks/useIslands';
+import { useTabThumbnailUrl } from '../../hooks/useTabThumbnailUrl';
 import { ISLAND_COLOR_TOKENS } from './CaptureTabsModal';
 
 interface IslandCardProps {
   island: IslandWithTabs;
   deviceId: string;
+  viewMode?: IslandsViewMode;
   highlighted?: boolean;
   adapter?: BrowserTabsAdapter;
   onFeedback: (message: string) => void;
 }
 
-function TabItemFavicon({ url }: { url: string | null }) {
-  const [errored, setErrored] = useState(false);
+interface DragOverTarget {
+  tabId: string;
+  position: 'before' | 'after';
+}
 
-  if (!url || errored) {
+function TabItemFavicon({ url, pageUrl }: { url: string | null; pageUrl: string }) {
+  const candidates = useMemo(() => {
+    const list: string[] = [];
+    const extFavicon = getBrowserFaviconUrl(pageUrl, 32);
+    if (extFavicon) list.push(extFavicon);
+    if (url) list.push(url);
+    return list;
+  }, [url, pageUrl]);
+
+  const [candidateIdx, setCandidateIdx] = useState(0);
+
+  useEffect(() => {
+    setCandidateIdx(0);
+  }, [candidates]);
+
+  const currentSrc = candidates[candidateIdx];
+  if (!currentSrc) {
     return <Globe className="h-3.5 w-3.5 shrink-0 text-text-muted" aria-hidden="true" />;
   }
 
   return (
     <img
-      src={url}
+      src={currentSrc}
       alt=""
       referrerPolicy="no-referrer"
-      onError={() => setErrored(true)}
+      onError={() => setCandidateIdx((prev) => prev + 1)}
       className="h-3.5 w-3.5 shrink-0 rounded-chip object-contain"
     />
+  );
+}
+
+function TabGridPreview({
+  tab,
+  islandColorToken,
+}: {
+  tab: IslandTab;
+  islandColorToken: ColorToken;
+}) {
+  const thumbnailUrl = useTabThumbnailUrl(tab.canonicalUrl, true);
+  const iconCandidates = useMemo(() => {
+    const list: string[] = [];
+    const extFavicon = getBrowserFaviconUrl(tab.url, 64);
+    if (extFavicon) list.push(extFavicon);
+    if (tab.faviconUrl) list.push(tab.faviconUrl);
+    return list;
+  }, [tab.url, tab.faviconUrl]);
+
+  const [thumbFailed, setThumbFailed] = useState(false);
+  const [iconIdx, setIconIdx] = useState(0);
+
+  useEffect(() => {
+    setThumbFailed(false);
+  }, [thumbnailUrl]);
+
+  useEffect(() => {
+    setIconIdx(0);
+  }, [iconCandidates]);
+
+  if (thumbnailUrl && !thumbFailed) {
+    return (
+      <img
+        src={thumbnailUrl}
+        alt=""
+        loading="lazy"
+        onError={() => setThumbFailed(true)}
+        className="h-full w-full object-cover object-top"
+      />
+    );
+  }
+
+  const activeIconSrc = iconCandidates[iconIdx];
+  const initial = (tab.domain.replace(/^www\./, '').charAt(0) || '?').toUpperCase();
+
+  return (
+    <div
+      className="flex h-full w-full flex-col items-center justify-center gap-1.5 px-2"
+      style={{
+        background: `linear-gradient(135deg, color-mix(in srgb, var(--atoll-island-${islandColorToken}) 18%, var(--atoll-surface)) 0%, var(--atoll-surface-elevated) 100%)`,
+      }}
+    >
+      <div className="flex h-9 w-9 items-center justify-center rounded-btn border border-border bg-surface">
+        {activeIconSrc ? (
+          <img
+            src={activeIconSrc}
+            alt=""
+            referrerPolicy="no-referrer"
+            onError={() => setIconIdx((prev) => prev + 1)}
+            className="h-5 w-5 rounded-chip object-contain"
+          />
+        ) : (
+          <span
+            className="atoll-heading text-sm"
+            style={{ color: `var(--atoll-island-${islandColorToken})` }}
+          >
+            {initial}
+          </span>
+        )}
+      </div>
+      <span className="max-w-[92%] truncate rounded-chip border border-border bg-surface px-1.5 py-0.5 text-[10px] text-text-muted">
+        {tab.domain}
+      </span>
+    </div>
   );
 }
 
 export function IslandCard({
   island,
   deviceId,
+  viewMode = 'list',
   highlighted = false,
   adapter = webExtensionTabsAdapter,
   onFeedback,
@@ -81,6 +190,9 @@ export function IslandCard({
 
   const [confirmDelete, setConfirmDelete] = useState<boolean>(false);
   const [busy, setBusy] = useState<boolean>(false);
+
+  const [draggedTabId, setDraggedTabId] = useState<string | null>(null);
+  const [dragOverTarget, setDragOverTarget] = useState<DragOverTarget | null>(null);
 
   useEffect(() => {
     if (highlighted) {
@@ -158,11 +270,29 @@ export function IslandCard({
     onFeedback(`Ilha "${island.name}" removida.`);
   };
 
+  const handleExportIsland = () => {
+    const json = exportIslandsJson([island], island.tabs, [island.id]);
+    const slug = slugifyIslandFilename(island.name);
+    downloadTextFile(
+      `atoll-island-${slug}.json`,
+      json,
+      'application/json;charset=utf-8',
+    );
+    onFeedback(`Ilha "${island.name}" exportada.`);
+  };
+
   const handleSaveActiveTab = async () => {
     const activeTab = await adapter.getActiveTab();
     if (!activeTab) {
       onFeedback('Nenhuma aba web ativa nesta janela.');
       return;
+    }
+
+    try {
+      const canonical = normalizeUrl(activeTab.url).canonicalUrl;
+      void captureActiveTabThumbnailInBackground(atollDb, canonical, adapter);
+    } catch {
+      // Ignore thumbnail capture errors
     }
 
     const res = await addTabToIslandUseCase(atollDb, island.id, {
@@ -196,6 +326,100 @@ export function IslandCard({
 
   const handleOpenSingleTab = async (tab: IslandTab) => {
     await adapter.openTab(tab.url, { active: true });
+  };
+
+  const handleCopyTabUrl = async (tab: IslandTab) => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(tab.url);
+        onFeedback('Link copiado para a área de transferência.');
+      }
+    } catch {
+      onFeedback('Não foi possível copiar o link.');
+    }
+  };
+
+  // Native HTML5 Drag-and-Drop handlers scoped strictly to tabs within this island
+  const handleTabDragStart = (event: DragEvent<HTMLElement>, tabId: string) => {
+    setDraggedTabId(tabId);
+    setDragOverTarget(null);
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain', tabId);
+  };
+
+  const handleTabDragOver = (
+    event: DragEvent<HTMLElement>,
+    targetTabId: string,
+    axis: 'vertical' | 'horizontal',
+  ) => {
+    if (!draggedTabId || draggedTabId === targetTabId) {
+      return;
+    }
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+
+    const rect = event.currentTarget.getBoundingClientRect();
+    const isAfter =
+      axis === 'vertical'
+        ? event.clientY > rect.top + rect.height / 2
+        : event.clientX > rect.left + rect.width / 2;
+    const position: 'before' | 'after' = isAfter ? 'after' : 'before';
+
+    if (
+      dragOverTarget?.tabId !== targetTabId ||
+      dragOverTarget.position !== position
+    ) {
+      setDragOverTarget({ tabId: targetTabId, position });
+    }
+  };
+
+  const handleTabDragLeave = (event: DragEvent<HTMLElement>, targetTabId: string) => {
+    const related = event.relatedTarget as Node | null;
+    if (related && event.currentTarget.contains(related)) {
+      return;
+    }
+    if (dragOverTarget?.tabId === targetTabId) {
+      setDragOverTarget(null);
+    }
+  };
+
+  const handleTabDrop = async (
+    event: DragEvent<HTMLElement>,
+    targetTabId: string,
+  ) => {
+    event.preventDefault();
+    const sourceId = draggedTabId || event.dataTransfer.getData('text/plain');
+    const dropPosition =
+      dragOverTarget?.tabId === targetTabId ? dragOverTarget.position : 'before';
+
+    setDraggedTabId(null);
+    setDragOverTarget(null);
+
+    if (!sourceId || sourceId === targetTabId) {
+      return;
+    }
+
+    const currentIds = island.tabs.map((t) => t.id);
+    const fromIndex = currentIds.indexOf(sourceId);
+    if (fromIndex === -1 || !currentIds.includes(targetTabId)) {
+      return;
+    }
+
+    const nextIds = currentIds.filter((id) => id !== sourceId);
+    const targetIdxInFiltered = nextIds.indexOf(targetTabId);
+    const insertIdx =
+      dropPosition === 'after' ? targetIdxInFiltered + 1 : targetIdxInFiltered;
+    nextIds.splice(insertIdx, 0, sourceId);
+
+    const unchanged = nextIds.every((id, idx) => id === currentIds[idx]);
+    if (!unchanged) {
+      await reorderIslandTabsUseCase(atollDb, island.id, nextIds);
+    }
+  };
+
+  const handleTabDragEnd = () => {
+    setDraggedTabId(null);
+    setDragOverTarget(null);
   };
 
   const tabCountLabel = `${island.tabs.length} ${island.tabs.length === 1 ? 'aba' : 'abas'}`;
@@ -313,6 +537,16 @@ export function IslandCard({
           >
             <FolderInput className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
             Arquivar
+          </button>
+
+          <button
+            type="button"
+            onClick={handleExportIsland}
+            title="Exportar ilha (.json)"
+            aria-label="Exportar ilha"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-btn border border-border bg-surface-elevated text-text-muted transition-colors hover:border-border-focus hover:text-primary"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
 
@@ -473,7 +707,7 @@ export function IslandCard({
         </div>
       ) : null}
 
-      {/* Expanded Tabs List */}
+      {/* Expanded Tabs Area (List Mode or Grid Mode with Native DnD) */}
       {expanded ? (
         <div className="mt-2.5 flex flex-col gap-1.5 border-t border-border pt-2.5">
           <button
@@ -489,55 +723,217 @@ export function IslandCard({
             <p className="py-2 text-center text-xs text-text-muted">
               Nenhuma aba nesta ilha ainda.
             </p>
-          ) : (
-            <ul className="flex flex-col gap-1">
-              {island.tabs.map((tab, index) => (
-                <li
-                  key={tab.id}
-                  className="group flex items-center gap-1.5 rounded-btn border border-border bg-bg px-2 py-1.5 transition-colors hover:border-border-focus"
-                >
-                  <button
-                    type="button"
-                    onClick={() => void handleOpenSingleTab(tab)}
-                    className="flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-none"
-                  >
-                    <TabItemFavicon url={tab.faviconUrl} />
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-xs text-text-primary">{tab.title}</p>
-                      <p className="truncate text-[11px] text-text-muted">{tab.domain}</p>
-                    </div>
-                  </button>
+          ) : viewMode === 'grid' ? (
+            <div className="grid grid-cols-2 gap-2">
+              {island.tabs.map((tab, index) => {
+                const isDragging = draggedTabId === tab.id;
+                const isDropTarget = dragOverTarget?.tabId === tab.id;
 
-                  <div className="flex shrink-0 items-center gap-0.5">
+                return (
+                  <div
+                    key={tab.id}
+                    draggable
+                    onDragStart={(e) => handleTabDragStart(e, tab.id)}
+                    onDragOver={(e) => handleTabDragOver(e, tab.id, 'horizontal')}
+                    onDragLeave={(e) => handleTabDragLeave(e, tab.id)}
+                    onDrop={(e) => void handleTabDrop(e, tab.id)}
+                    onDragEnd={handleTabDragEnd}
+                    className={`group relative flex cursor-grab flex-col overflow-hidden rounded-card border bg-surface-elevated transition-all active:cursor-grabbing ${
+                      isDropTarget
+                        ? 'border-border-focus ring-2 ring-border-focus'
+                        : 'border-border hover:border-border-focus'
+                    } ${isDragging ? 'opacity-45' : ''}`}
+                  >
+                    {isDropTarget ? (
+                      <span
+                        aria-hidden="true"
+                        className={`pointer-events-none absolute inset-y-0 z-10 w-1 bg-primary ${
+                          dragOverTarget.position === 'before' ? 'left-0' : 'right-0'
+                        }`}
+                      />
+                    ) : null}
+
+                    {/* Preview Area (16:10) */}
+                    <div className="relative aspect-[16/10] w-full overflow-hidden border-b border-border bg-bg">
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenSingleTab(tab)}
+                        aria-label={`Abrir ${tab.title}`}
+                        className="block h-full w-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus"
+                      >
+                        <TabGridPreview
+                          tab={tab}
+                          islandColorToken={island.colorToken}
+                        />
+                      </button>
+
+                      {/* Discreet Hover / Focus Quick Actions */}
+                      <div className="absolute right-1 top-1 flex items-center gap-0.5 rounded-btn border border-border bg-surface/95 p-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleOpenSingleTab(tab);
+                          }}
+                          title="Abrir aba"
+                          aria-label="Abrir aba"
+                          className="inline-flex h-5 w-5 items-center justify-center rounded-btn text-text-muted hover:bg-surface-elevated hover:text-primary"
+                        >
+                          <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleCopyTabUrl(tab);
+                          }}
+                          title="Copiar link"
+                          aria-label="Copiar link"
+                          className="inline-flex h-5 w-5 items-center justify-center rounded-btn text-text-muted hover:bg-surface-elevated hover:text-text-primary"
+                        >
+                          <Copy className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleRemoveTab(tab);
+                          }}
+                          title="Remover aba"
+                          aria-label="Remover aba"
+                          className="inline-flex h-5 w-5 items-center justify-center rounded-btn text-text-muted hover:bg-surface-elevated hover:text-error"
+                        >
+                          <X className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                      </div>
+
+                      {/* Accessible Keyboard Reorder Controls on Hover/Focus */}
+                      <div className="absolute bottom-1 left-1 flex items-center gap-0.5 rounded-btn border border-border bg-surface/95 p-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+                        <button
+                          type="button"
+                          disabled={index === 0}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleMoveTab(index, -1);
+                          }}
+                          aria-label="Mover aba para trás"
+                          className="inline-flex h-5 w-5 items-center justify-center rounded-btn text-text-muted hover:bg-surface-elevated hover:text-text-primary disabled:opacity-30"
+                        >
+                          <ChevronUp className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={index === island.tabs.length - 1}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleMoveTab(index, 1);
+                          }}
+                          aria-label="Mover aba para frente"
+                          className="inline-flex h-5 w-5 items-center justify-center rounded-btn text-text-muted hover:bg-surface-elevated hover:text-text-primary disabled:opacity-30"
+                        >
+                          <ChevronDown className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Mini-Card Footer */}
                     <button
                       type="button"
-                      disabled={index === 0}
-                      onClick={() => void handleMoveTab(index, -1)}
-                      aria-label="Subir aba"
-                      className="inline-flex h-6 w-6 items-center justify-center rounded-btn text-text-muted hover:bg-surface-elevated hover:text-text-primary disabled:opacity-30"
+                      onClick={() => void handleOpenSingleTab(tab)}
+                      className="flex flex-1 flex-col justify-between gap-1 p-2 text-left focus-visible:outline-none"
                     >
-                      <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={index === island.tabs.length - 1}
-                      onClick={() => void handleMoveTab(index, 1)}
-                      aria-label="Descer aba"
-                      className="inline-flex h-6 w-6 items-center justify-center rounded-btn text-text-muted hover:bg-surface-elevated hover:text-text-primary disabled:opacity-30"
-                    >
-                      <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleRemoveTab(tab)}
-                      aria-label="Remover aba"
-                      className="inline-flex h-6 w-6 items-center justify-center rounded-btn text-text-muted hover:bg-surface-elevated hover:text-error"
-                    >
-                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      <p className="line-clamp-2 text-xs leading-snug text-text-primary">
+                        {tab.title}
+                      </p>
+                      <p className="truncate text-[11px] text-text-muted">
+                        {tab.domain}
+                      </p>
                     </button>
                   </div>
-                </li>
-              ))}
+                );
+              })}
+            </div>
+          ) : (
+            <ul className="flex flex-col gap-1">
+              {island.tabs.map((tab, index) => {
+                const isDragging = draggedTabId === tab.id;
+                const isDropTarget = dragOverTarget?.tabId === tab.id;
+
+                return (
+                  <li
+                    key={tab.id}
+                    draggable
+                    onDragStart={(e) => handleTabDragStart(e, tab.id)}
+                    onDragOver={(e) => handleTabDragOver(e, tab.id, 'vertical')}
+                    onDragLeave={(e) => handleTabDragLeave(e, tab.id)}
+                    onDrop={(e) => void handleTabDrop(e, tab.id)}
+                    onDragEnd={handleTabDragEnd}
+                    className={`group relative flex items-center gap-1.5 rounded-btn border bg-bg px-1.5 py-1.5 transition-colors ${
+                      isDropTarget
+                        ? 'border-border-focus bg-surface-elevated'
+                        : 'border-border hover:border-border-focus'
+                    } ${isDragging ? 'opacity-45' : ''}`}
+                  >
+                    {isDropTarget ? (
+                      <span
+                        aria-hidden="true"
+                        className={`pointer-events-none absolute inset-x-1 h-0.5 rounded-chip bg-primary ${
+                          dragOverTarget.position === 'before' ? '-top-1' : '-bottom-1'
+                        }`}
+                      />
+                    ) : null}
+
+                    <span
+                      title="Arraste para reordenar"
+                      aria-hidden="true"
+                      className="inline-flex h-5 w-4 shrink-0 cursor-grab items-center justify-center text-text-muted hover:text-text-primary active:cursor-grabbing"
+                    >
+                      <GripVertical className="h-3.5 w-3.5" />
+                    </span>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenSingleTab(tab)}
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-none"
+                    >
+                      <TabItemFavicon url={tab.faviconUrl} pageUrl={tab.url} />
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-xs text-text-primary">{tab.title}</p>
+                        <p className="truncate text-[11px] text-text-muted">{tab.domain}</p>
+                      </div>
+                    </button>
+
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      <button
+                        type="button"
+                        disabled={index === 0}
+                        onClick={() => void handleMoveTab(index, -1)}
+                        aria-label="Subir aba"
+                        className="inline-flex h-6 w-6 items-center justify-center rounded-btn text-text-muted hover:bg-surface-elevated hover:text-text-primary disabled:opacity-30"
+                      >
+                        <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={index === island.tabs.length - 1}
+                        onClick={() => void handleMoveTab(index, 1)}
+                        aria-label="Descer aba"
+                        className="inline-flex h-6 w-6 items-center justify-center rounded-btn text-text-muted hover:bg-surface-elevated hover:text-text-primary disabled:opacity-30"
+                      >
+                        <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleRemoveTab(tab)}
+                        aria-label="Remover aba"
+                        className="inline-flex h-6 w-6 items-center justify-center rounded-btn text-text-muted hover:bg-surface-elevated hover:text-error"
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </div>

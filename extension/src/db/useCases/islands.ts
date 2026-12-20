@@ -1,7 +1,11 @@
 import type { BrowserTabsAdapter, OpenBrowserTab } from '../../browser/tabsAdapter';
+import {
+  parseIslandsImportJson,
+  type IslandsImportRules,
+} from '../../core/islandsTransfer';
 import type { Island, IslandTab } from '../../core/types';
 import { inferTitleFromUrl, normalizeUrl } from '../../core/urlNormalizer';
-import { generateUuidV7 } from '../../core/uuidv7';
+import { generateUuidV7, isValidUuidV7 } from '../../core/uuidv7';
 import type { AtollDatabase } from '../atollDb';
 import { softDeleteEntity, upsertIsland, upsertIslandTab } from '../outboxRepository';
 
@@ -589,5 +593,175 @@ export async function parkOpenIslandTabsUseCase(
 
   return {
     closedCount: matchingTabIds.length,
+  };
+}
+
+export interface ImportIslandsResult {
+  islandsImported: number;
+  tabsImported: number;
+  skipped: number;
+}
+
+/**
+ * Imports islands & tabs from an `atoll-islands` v2 JSON file or a full Atoll `BackupExportV2`
+ * JSON file inside a single atomic Dexie transaction, recording all created records in `syncOutbox`.
+ *
+ * - If an active island with the same `id` already exists locally, preserves it safely and
+ *   appends only missing tabs (deduplicated by `canonicalUrl`).
+ * - If an island `id` collides with a soft-deleted tombstone or is not a valid UUIDv7,
+ *   generates a fresh UUIDv7 so existing sync tombstones are never corrupted.
+ */
+export async function importIslandsUseCase(
+  db: AtollDatabase,
+  jsonContent: string,
+  rules?: IslandsImportRules,
+  nowMs: number = Date.now(),
+): Promise<ImportIslandsResult> {
+  const parsed = parseIslandsImportJson(jsonContent, rules, nowMs);
+
+  let islandsImported = 0;
+  let tabsImported = 0;
+  let skipped = parsed.skipped;
+
+  await db.transaction('rw', db.islands, db.islandTabs, db.syncOutbox, async () => {
+    const existingIslands = await db.islands.toArray();
+    const existingTabs = await db.islandTabs.toArray();
+
+    const existingIslandById = new Map<string, Island>(
+      existingIslands.map((island) => [island.id, island]),
+    );
+    const existingTabIdSet = new Set<string>(existingTabs.map((tab) => tab.id));
+
+    let nextIslandSortOrder =
+      existingIslands
+        .filter((island) => island.deletedAt === null)
+        .reduce((max, island) => (island.sortOrder > max ? island.sortOrder : max), -1) + 1;
+
+    // Group incoming tabs by their source islandId (already sorted by sortOrder ASC)
+    const incomingTabsByIslandId = new Map<string, IslandTab[]>();
+    for (const tab of parsed.islandTabs) {
+      const list = incomingTabsByIslandId.get(tab.islandId) ?? [];
+      list.push(tab);
+      incomingTabsByIslandId.set(tab.islandId, list);
+    }
+
+    for (let idx = 0; idx < parsed.islands.length; idx += 1) {
+      const importedIsland = parsed.islands[idx];
+      const incomingTabs = incomingTabsByIslandId.get(importedIsland.id) ?? [];
+      const existingIsland = existingIslandById.get(importedIsland.id);
+
+      if (existingIsland && existingIsland.deletedAt === null) {
+        // Safe merge: keep existing island intact and add only missing tabs by canonicalUrl
+        const currentActiveTabs = existingTabs.filter(
+          (tab) => tab.islandId === existingIsland.id && tab.deletedAt === null,
+        );
+        const existingCanonicals = new Set(currentActiveTabs.map((tab) => tab.canonicalUrl));
+        let nextTabOrder =
+          currentActiveTabs.reduce(
+            (max, tab) => (tab.sortOrder > max ? tab.sortOrder : max),
+            -1,
+          ) + 1;
+
+        for (const tab of incomingTabs) {
+          if (existingCanonicals.has(tab.canonicalUrl)) {
+            skipped += 1;
+            continue;
+          }
+
+          const tabId =
+            isValidUuidV7(tab.id) && !existingTabIdSet.has(tab.id)
+              ? tab.id
+              : generateUuidV7(nowMs);
+          existingTabIdSet.add(tabId);
+          existingCanonicals.add(tab.canonicalUrl);
+
+          const tabRecord: IslandTab = {
+            ...tab,
+            id: tabId,
+            islandId: existingIsland.id,
+            sortOrder: nextTabOrder++,
+            updatedAt: nowMs,
+            deletedAt: null,
+          };
+
+          await db.islandTabs.put(tabRecord);
+          await db.syncOutbox.put({
+            entityType: 'island_tab',
+            entityId: tabRecord.id,
+            operation: 'upsert',
+            updatedAt: nowMs,
+          });
+          existingTabs.push(tabRecord);
+          tabsImported += 1;
+        }
+        continue;
+      }
+
+      // Create new island (fresh UUIDv7 if colliding with a tombstone or non-UUIDv7)
+      const targetIslandId =
+        isValidUuidV7(importedIsland.id) && !existingIslandById.has(importedIsland.id)
+          ? importedIsland.id
+          : generateUuidV7(nowMs);
+
+      const islandRecord: Island = {
+        ...importedIsland,
+        id: targetIslandId,
+        sortOrder: nextIslandSortOrder++,
+        updatedAt: nowMs,
+        deletedAt: null,
+      };
+
+      await db.islands.put(islandRecord);
+      await db.syncOutbox.put({
+        entityType: 'island',
+        entityId: islandRecord.id,
+        operation: 'upsert',
+        updatedAt: nowMs,
+      });
+      existingIslandById.set(islandRecord.id, islandRecord);
+      islandsImported += 1;
+
+      const seenCanonicals = new Set<string>();
+      let nextTabOrder = 0;
+
+      for (const tab of incomingTabs) {
+        if (seenCanonicals.has(tab.canonicalUrl)) {
+          skipped += 1;
+          continue;
+        }
+        seenCanonicals.add(tab.canonicalUrl);
+
+        const tabId =
+          isValidUuidV7(tab.id) && !existingTabIdSet.has(tab.id)
+            ? tab.id
+            : generateUuidV7(nowMs);
+        existingTabIdSet.add(tabId);
+
+        const tabRecord: IslandTab = {
+          ...tab,
+          id: tabId,
+          islandId: targetIslandId,
+          sortOrder: nextTabOrder++,
+          updatedAt: nowMs,
+          deletedAt: null,
+        };
+
+        await db.islandTabs.put(tabRecord);
+        await db.syncOutbox.put({
+          entityType: 'island_tab',
+          entityId: tabRecord.id,
+          operation: 'upsert',
+          updatedAt: nowMs,
+        });
+        existingTabs.push(tabRecord);
+        tabsImported += 1;
+      }
+    }
+  });
+
+  return {
+    islandsImported,
+    tabsImported,
+    skipped,
   };
 }

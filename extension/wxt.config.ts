@@ -35,7 +35,7 @@ export default defineConfig({
     permissions:
       browser === 'firefox'
         ? ['storage', 'tabs']
-        : ['storage', 'tabs', 'sidePanel', 'tabGroups'],
+        : ['storage', 'tabs', 'sidePanel', 'tabGroups', 'favicon'],
     ...(browser === 'firefox'
       ? {
           optional_permissions: ['tabGroups'],

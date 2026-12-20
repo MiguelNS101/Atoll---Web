@@ -432,4 +432,134 @@ describe('LanSyncAdapter (LAN v2 Sync + WebSocket + File Hub)', () => {
     expect(serialized).not.toContain('9988');
     expect(serialized).not.toContain('secret-e2ee-passphrase');
   });
+
+  it('5. automatically falls back from offline primary Wi-Fi baseUrl to Tailscale fallbackUrl for HTTP, File Hub, and WebSocket', async () => {
+    const tailscaleServer = new MockLanServerV2('4821');
+    const tailscaleFetch = tailscaleServer.createFetch();
+
+    const routedFetch: typeof fetch = async (input, init) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      if (urlStr.startsWith('http://192.168.1.50:8080')) {
+        throw new Error('EHOSTUNREACH: Wi-Fi LAN offline');
+      }
+      return tailscaleFetch(input, init);
+    };
+
+    const openedSockets: MockWebSocket[] = [];
+    const adapter = new LanSyncAdapter({
+      fetchImpl: routedFetch,
+      probeTimeoutMs: 200,
+      webSocketFactory: (url) => {
+        const ws = new MockWebSocket(url);
+        openedSockets.push(ws);
+        return ws;
+      },
+    });
+
+    await adapter.configure({
+      baseUrl: 'http://192.168.1.50:8080',
+      fallbackUrl: 'http://100.64.0.12:8080/',
+      pin: '4821',
+    });
+
+    // Pairing config exports both baseUrl and fallbackUrl (zero PIN)
+    expect(adapter.exportPairingConfig()).toEqual({
+      v: 2,
+      driver: 'lan',
+      config: {
+        baseUrl: 'http://192.168.1.50:8080',
+        fallbackUrl: 'http://100.64.0.12:8080',
+      },
+    });
+
+    // HTTP testConnection probes primary (fails) and switches seamlessly to Tailscale fallback
+    const conn = await adapter.testConnection();
+    expect(conn.ok).toBe(true);
+    expect(adapter.activeEndpointLabel).toBe('Tailscale / Fallback');
+    expect(adapter.activeBaseUrl).toBe('http://100.64.0.12:8080');
+
+    // File Hub works over the resolved Tailscale fallback
+    await adapter.uploadFile({
+      name: 'backup.bin',
+      data: new Uint8Array([9, 8, 7]),
+    });
+    const listed = await adapter.listFiles();
+    expect(listed.map((f) => f.name)).toEqual(['backup.bin']);
+
+    // WebSocket connects to ws://100.64.0.12:8080/api/v2/ws?pin=4821
+    const statusEvents: Array<{ connected: boolean; endpointLabel: string | null }> = [];
+    const unsubscribe = adapter.subscribe(() => {}, {
+      onConnectionChange: (s) => statusEvents.push({ connected: s.connected, endpointLabel: s.endpointLabel }),
+    });
+
+    // Allow async probe microtasks to resolve
+    await new Promise((r) => setTimeout(r, 20));
+    expect(openedSockets).toHaveLength(1);
+    expect(openedSockets[0].url).toBe('ws://100.64.0.12:8080/api/v2/ws?pin=4821');
+
+    openedSockets[0].emitOpen();
+    expect(statusEvents).toEqual([
+      { connected: true, endpointLabel: 'Tailscale / Fallback' },
+    ]);
+
+    unsubscribe();
+  });
+
+  it('6. SyncManager triggers a silent outbox flush immediately when LAN WebSocket connects or reconnects', async () => {
+    const { SyncManager } = await import('../syncManager');
+    const { DEFAULT_SYNC_SETTINGS } = await import('../syncConfigStorage');
+
+    const server = new MockLanServerV2('');
+    const sockets: MockWebSocket[] = [];
+    const db = createIsolatedDb('atoll_lan_silent_flush');
+
+    let storedSettings = { ...DEFAULT_SYNC_SETTINGS, driverConfigs: {} };
+    const manager = new SyncManager(db, {
+      storage: {
+        load: async () => structuredClone(storedSettings),
+        save: async (next) => {
+          storedSettings = structuredClone(next);
+          return structuredClone(storedSettings);
+        },
+      },
+      adapterFactory: async (_driverId, config) => {
+        const lan = new LanSyncAdapter({
+          fetchImpl: server.createFetch(),
+          webSocketFactory: (url) => {
+            const ws = new MockWebSocket(url);
+            sockets.push(ws);
+            return ws;
+          },
+        });
+        await lan.configure(config);
+        return lan;
+      },
+    });
+
+    await manager.init();
+    await manager.saveDriverConfig('lan', { baseUrl: 'http://192.168.1.50:8080' });
+
+    // Queue an offline bookmark mutation while phone is offline
+    await saveBookmarkUseCase(
+      db,
+      { rawUrl: 'https://offline-first.atoll.app', title: 'Offline First', folderPath: 'Geral' },
+      8_000,
+    );
+    expect(await db.syncOutbox.count()).toBe(1);
+
+    manager.startRealtime();
+    expect(sockets).toHaveLength(1);
+    expect(manager.getState().lanOnline).toBe(false);
+
+    // Phone comes online -> WS onopen fires -> silent flush pushes outbox automatically
+    sockets[0].emitOpen();
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(manager.getState().lanOnline).toBe(true);
+    expect(manager.getState().lanEndpointLabel).toBe('Wi-Fi LAN');
+    expect(await db.syncOutbox.count()).toBe(0);
+    expect(server.records.size).toBe(1);
+
+    manager.dispose();
+  });
 });

@@ -1,12 +1,25 @@
-import { Check, Layers, Plus, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { Check, Download, Layers, LayoutGrid, List, Plus, Upload, X } from 'lucide-react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { downloadTextFile, readFileAsText } from '../../browser/fileIo';
 import {
   webExtensionTabsAdapter,
   type BrowserTabsAdapter,
 } from '../../browser/tabsAdapter';
+import {
+  exportIslandsJson,
+  formatExportDate,
+} from '../../core/islandsTransfer';
 import type { ColorToken } from '../../core/types';
 import { atollDb } from '../../db/atollDb';
-import { createIslandUseCase } from '../../db/useCases/islands';
+import {
+  getIslandsViewMode,
+  setIslandsViewMode,
+  type IslandsViewMode,
+} from '../../db/localSettings';
+import {
+  createIslandUseCase,
+  importIslandsUseCase,
+} from '../../db/useCases/islands';
 import { useIslandsWithTabs } from '../../hooks/useIslands';
 import { useTheme } from '../../theme/ThemeProvider';
 import { CaptureTabsModal, ISLAND_COLOR_TOKENS } from './CaptureTabsModal';
@@ -29,12 +42,27 @@ export function IslandsView({
 }: IslandsViewProps) {
   const { theme } = useTheme();
   const islands = useIslandsWithTabs(atollDb);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const [showCaptureSheet, setShowCaptureSheet] = useState<boolean>(false);
   const [showNewIslandForm, setShowNewIslandForm] = useState<boolean>(false);
   const [newName, setNewName] = useState<string>('');
   const [newColor, setNewColor] = useState<ColorToken>('blue');
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [importing, setImporting] = useState<boolean>(false);
+  const [viewMode, setViewMode] = useState<IslandsViewMode>('list');
+
+  useEffect(() => {
+    let active = true;
+    void getIslandsViewMode().then((storedMode) => {
+      if (active) {
+        setViewMode(storedMode);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (externalFeedback) {
@@ -43,6 +71,11 @@ export function IslandsView({
   }, [externalFeedback]);
 
   const hasNativeTabGroups = adapter.supportsTabGroups();
+
+  const handleChangeViewMode = (nextMode: IslandsViewMode) => {
+    setViewMode(nextMode);
+    void setIslandsViewMode(nextMode);
+  };
 
   const handleCreateEmptyIsland = async () => {
     if (newName.trim().length === 0) return;
@@ -57,8 +90,76 @@ export function IslandsView({
     setFeedback(`Ilha "${created.name}" criada.`);
   };
 
+  const handleExportAllIslands = async () => {
+    const [allIslands, allTabs] = await Promise.all([
+      atollDb.islands.toArray(),
+      atollDb.islandTabs.toArray(),
+    ]);
+    const activeCount = allIslands.filter((item) => item.deletedAt === null).length;
+    if (activeCount === 0) {
+      setFeedback('Nenhuma ilha ativa para exportar.');
+      return;
+    }
+
+    const nowMs = Date.now();
+    const json = exportIslandsJson(allIslands, allTabs, undefined, nowMs);
+    downloadTextFile(
+      `atoll-islands-${formatExportDate(nowMs)}.json`,
+      json,
+      'application/json;charset=utf-8',
+    );
+    setFeedback(
+      `${activeCount} ${activeCount === 1 ? 'ilha exportada' : 'ilhas exportadas'}.`,
+    );
+  };
+
+  const handleImportFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) {
+      return;
+    }
+
+    setImporting(true);
+    try {
+      const content = await readFileAsText(file);
+      const result = await importIslandsUseCase(atollDb, content);
+      const islandLabel =
+        result.islandsImported === 1 ? 'ilha importada' : 'ilhas importadas';
+      const tabLabel = result.tabsImported === 1 ? 'aba' : 'abas';
+
+      if (result.islandsImported === 0 && result.tabsImported === 0) {
+        setFeedback('Nenhuma ilha ou aba nova encontrada no arquivo.');
+      } else if (result.islandsImported === 0) {
+        setFeedback(
+          `${result.tabsImported} ${tabLabel} adicionada${result.tabsImported === 1 ? '' : 's'} em ilhas existentes.`,
+        );
+      } else {
+        setFeedback(
+          `${result.islandsImported} ${islandLabel} (${result.tabsImported} ${tabLabel}).`,
+        );
+      }
+    } catch (err) {
+      setFeedback(
+        err instanceof Error ? err.message : 'Falha ao importar arquivo JSON de ilhas.',
+      );
+    } finally {
+      setImporting(false);
+    }
+  };
+
   return (
     <section className="flex flex-col gap-list-gap">
+      {/* Hidden JSON File Input for Island Import */}
+      <input
+        ref={importInputRef}
+        type="file"
+        accept=".json,application/json"
+        onChange={(e) => void handleImportFileChange(e)}
+        className="hidden"
+        aria-label="Importar ilhas de arquivo JSON"
+      />
+
       {/* Compact Top Action Bar */}
       <div className="flex items-center gap-2">
         <button
@@ -86,14 +187,76 @@ export function IslandsView({
         </button>
       </div>
 
-      {/* Browser Capability Indicator */}
-      <div className="flex items-center justify-between gap-2 text-xs text-text-muted">
-        <span className="atoll-label truncate">
-          {hasNativeTabGroups ? 'Grupos Nativos (tabGroups)' : 'Modo Universal (Side Panel)'}
-        </span>
-        <span className="tabular-nums whitespace-nowrap">
-          {islands.length} {islands.length === 1 ? 'ilha' : 'ilhas'}
-        </span>
+      {/* Capability Strip, View Mode Toggle (Lista | Grid), & Import/Export Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs text-text-muted">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="atoll-label truncate">
+            {hasNativeTabGroups ? 'Grupos Nativos' : 'Side Panel'}
+          </span>
+          <span aria-hidden="true">·</span>
+          <span className="tabular-nums whitespace-nowrap">
+            {islands.length} {islands.length === 1 ? 'ilha' : 'ilhas'}
+          </span>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {/* Compact List | Grid View Switcher */}
+          <div
+            role="group"
+            aria-label="Modo de visualização das abas"
+            className="inline-flex items-center rounded-btn border border-border bg-surface-elevated p-0.5"
+          >
+            <button
+              type="button"
+              aria-pressed={viewMode === 'list'}
+              onClick={() => handleChangeViewMode('list')}
+              title="Visualização em Lista"
+              className={`atoll-label inline-flex h-6 items-center gap-1 rounded-btn px-1.5 text-[11px] transition-colors whitespace-nowrap ${
+                viewMode === 'list'
+                  ? 'bg-surface text-primary border border-border-focus'
+                  : 'text-text-muted hover:text-text-primary border border-transparent'
+              }`}
+            >
+              <List className="h-3 w-3 shrink-0" aria-hidden="true" />
+              Lista
+            </button>
+            <button
+              type="button"
+              aria-pressed={viewMode === 'grid'}
+              onClick={() => handleChangeViewMode('grid')}
+              title="Visualização em Grid com preview"
+              className={`atoll-label inline-flex h-6 items-center gap-1 rounded-btn px-1.5 text-[11px] transition-colors whitespace-nowrap ${
+                viewMode === 'grid'
+                  ? 'bg-surface text-primary border border-border-focus'
+                  : 'text-text-muted hover:text-text-primary border border-transparent'
+              }`}
+            >
+              <LayoutGrid className="h-3 w-3 shrink-0" aria-hidden="true" />
+              Grid
+            </button>
+          </div>
+
+          <button
+            type="button"
+            disabled={importing}
+            onClick={() => importInputRef.current?.click()}
+            title="Importar ilhas (.json)"
+            aria-label="Importar ilhas (.json)"
+            className="atoll-label inline-flex h-7 items-center gap-1 rounded-btn border border-border bg-surface-elevated px-2 text-[11px] text-text-primary transition-colors hover:border-border-focus hover:text-primary disabled:opacity-40 whitespace-nowrap"
+          >
+            <Upload className="h-3 w-3 shrink-0" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            disabled={islands.length === 0}
+            onClick={() => void handleExportAllIslands()}
+            title="Exportar todas as ilhas (.json)"
+            aria-label="Exportar todas as ilhas (.json)"
+            className="atoll-label inline-flex h-7 items-center gap-1 rounded-btn border border-border bg-surface-elevated px-2 text-[11px] text-text-primary transition-colors hover:border-border-focus hover:text-primary disabled:opacity-40 whitespace-nowrap"
+          >
+            <Download className="h-3 w-3 shrink-0" aria-hidden="true" />
+          </button>
+        </div>
       </div>
 
       {/* Dismissible Feedback Banner */}
@@ -245,6 +408,7 @@ export function IslandsView({
               key={island.id}
               island={island}
               deviceId={deviceId}
+              viewMode={viewMode}
               highlighted={focusedIslandId === island.id}
               adapter={adapter}
               onFeedback={(msg) => setFeedback(msg)}

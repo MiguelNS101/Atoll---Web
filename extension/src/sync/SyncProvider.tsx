@@ -32,6 +32,7 @@ interface SyncContextValue {
   createGistVault: (token: string, filename?: string) => Promise<CreateVaultGistResult>;
   testCurrentConnection: () => Promise<ConnectionTestResult>;
   syncNow: () => Promise<SyncRunReport | null>;
+  reconnectAndSync: () => Promise<SyncRunReport | null>;
   setupE2ee: (passphrase: string) => Promise<E2eeMeta>;
   unlockE2ee: (passphrase: string) => Promise<void>;
   lockE2ee: () => void;
@@ -155,6 +156,8 @@ export function SyncProvider({ children }: { children: ReactNode }) {
 
   const syncNow = useCallback(() => manager.syncNow(), [manager]);
 
+  const reconnectAndSync = useCallback(() => manager.reconnectAndSync(), [manager]);
+
   const setupE2ee = useCallback(
     async (passphrase: string) => {
       const meta = await manager.setupE2ee(passphrase);
@@ -179,7 +182,14 @@ export function SyncProvider({ children }: { children: ReactNode }) {
   const getPairingUri = useCallback(() => manager.getPairingUri(), [manager]);
 
   const applyPairingUri = useCallback(
-    (uri: string) => manager.applyPairingUri(uri),
+    async (uri: string) => {
+      const payload = await manager.applyPairingUri(uri);
+      const next = manager.getState();
+      if (next.isConfigured && (!next.e2eeEnabled || next.e2eeUnlocked)) {
+        manager.startRealtime();
+      }
+      return payload;
+    },
     [manager],
   );
 
@@ -196,6 +206,7 @@ export function SyncProvider({ children }: { children: ReactNode }) {
       createGistVault,
       testCurrentConnection,
       syncNow,
+      reconnectAndSync,
       setupE2ee,
       unlockE2ee,
       lockE2ee,
@@ -214,6 +225,7 @@ export function SyncProvider({ children }: { children: ReactNode }) {
       createGistVault,
       testCurrentConnection,
       syncNow,
+      reconnectAndSync,
       setupE2ee,
       unlockE2ee,
       lockE2ee,

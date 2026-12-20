@@ -16,12 +16,25 @@ export interface SyncStateEntry {
   lastError: string | null;
 }
 
+/**
+ * Purely local tab thumbnail cache entry stored as a compressed WebP/JPEG Blob.
+ * Keeps optional `dataUrl` strictly for backward-compatible reads of legacy entries.
+ * NEVER synced and NEVER enqueued into `syncOutbox`.
+ */
+export interface TabThumbnailEntry {
+  canonicalUrl: string;
+  blob?: Blob;
+  dataUrl?: string;
+  updatedAt: number;
+}
+
 export class AtollDatabase extends Dexie {
   islands!: Table<Island, string>;
   islandTabs!: Table<IslandTab, string>;
   bookmarks!: Table<Bookmark, string>;
   syncOutbox!: Table<SyncOutboxEntry, [SyncEntityType, string]>;
   syncState!: Table<SyncStateEntry, string>;
+  tabThumbnails!: Table<TabThumbnailEntry, string>;
 
   constructor(name: string = 'atoll_v2') {
     super(name);
@@ -33,6 +46,10 @@ export class AtollDatabase extends Dexie {
         'id, canonicalUrl, folderPath, domain, isFavorite, aiCategorized, createdAt, updatedAt, deletedAt',
       syncOutbox: '[entityType+entityId], updatedAt',
       syncState: 'driverId',
+    });
+
+    this.version(2).stores({
+      tabThumbnails: '&canonicalUrl, updatedAt',
     });
   }
 }
