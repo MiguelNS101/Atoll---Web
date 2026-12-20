@@ -40,6 +40,10 @@ class InMemoryTabsAdapter implements BrowserTabsAdapter {
     return this.openTabs.map((t) => ({ ...t }));
   }
 
+  async getCurrentWindowTabGroups() {
+    return [];
+  }
+
   async getActiveTab(): Promise<OpenBrowserTab | null> {
     return this.openTabs.find((t) => t.active) ?? null;
   }

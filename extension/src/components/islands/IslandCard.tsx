@@ -33,7 +33,7 @@ import {
   updateIslandUseCase,
 } from '../../db/useCases/islands';
 import type { IslandWithTabs } from '../../hooks/useIslands';
-import { ISLAND_COLOR_TOKENS } from './CaptureTabsSheet';
+import { ISLAND_COLOR_TOKENS } from './CaptureTabsModal';
 
 interface IslandCardProps {
   island: IslandWithTabs;

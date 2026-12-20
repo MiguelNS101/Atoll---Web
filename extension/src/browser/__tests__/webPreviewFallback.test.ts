@@ -21,6 +21,7 @@ describe('Web Preview Runtime Fallback', () => {
 
     expect(adapter.supportsTabGroups()).toBe(false);
     expect(await adapter.getCurrentWindowTabs()).toEqual([]);
+    expect(await adapter.getCurrentWindowTabGroups()).toEqual([]);
     expect(await adapter.getActiveTab()).toBeNull();
     expect(await adapter.openTab('https://example.com')).toBeNull();
     expect(

@@ -4,6 +4,7 @@ import { createAtollDb, type AtollDatabase } from '../../db/atollDb';
 import {
   addTabToIslandUseCase,
   captureAndParkTabsUseCase,
+  captureGroupedTabsUseCase,
   createIslandUseCase,
   deleteIslandUseCase,
   removeTabFromIslandUseCase,
@@ -52,6 +53,10 @@ class MockBrowserTabsAdapter implements BrowserTabsAdapter {
       .filter((t) => /^https?:\/\//i.test(t.url))
       .sort((a, b) => a.index - b.index)
       .map((t) => ({ ...t }));
+  }
+
+  async getCurrentWindowTabGroups() {
+    return [];
   }
 
   async getActiveTab(): Promise<OpenBrowserTab | null> {
@@ -513,5 +518,91 @@ describe('Islands Workflow (M2.2)', () => {
     const outbox = await db.syncOutbox.toArray();
     const deleteEntries = outbox.filter((entry) => entry.operation === 'delete');
     expect(deleteEntries).toHaveLength(4);
+  });
+
+  it('7. Captures multiple browser tab groups as separate islands and closes ONLY selected tab IDs', async () => {
+    const db = createTestDb();
+    const allTabs: OpenBrowserTab[] = [
+      {
+        tabId: 1,
+        windowId: 1,
+        url: 'https://linear.app/atoll',
+        title: 'Linear',
+        faviconUrl: null,
+        pinned: false,
+        active: true,
+        groupId: 10,
+        index: 0,
+      },
+      {
+        tabId: 2,
+        windowId: 1,
+        url: 'https://github.com/atoll/web',
+        title: 'GitHub Web',
+        faviconUrl: null,
+        pinned: false,
+        active: false,
+        groupId: 20,
+        index: 1,
+      },
+      {
+        tabId: 3,
+        windowId: 1,
+        url: 'https://github.com/atoll/android',
+        title: 'GitHub Android',
+        faviconUrl: null,
+        pinned: false,
+        active: false,
+        groupId: 20,
+        index: 2,
+      },
+      {
+        tabId: 4,
+        windowId: 1,
+        url: 'https://news.ycombinator.com',
+        title: 'HN (unselected loose tab)',
+        faviconUrl: null,
+        pinned: false,
+        active: false,
+        groupId: -1,
+        index: 3,
+      },
+    ];
+
+    const adapter = new MockBrowserTabsAdapter({
+      supportsTabGroups: true,
+      initialTabs: allTabs,
+    });
+
+    // User selected only groups 10 and 20, leaving loose tabId 4 unselected
+    const result = await captureGroupedTabsUseCase(
+      db,
+      adapter,
+      {
+        buckets: [
+          { name: 'Trabalho', colorToken: 'blue', tabs: [allTabs[0]] },
+          { name: 'GitHub', colorToken: 'purple', tabs: [allTabs[1], allTabs[2]] },
+        ],
+        closeAfterSave: true,
+        sourceDevice: 'pc-opera-gx',
+      },
+      1735802000000,
+    );
+
+    expect(result.islands).toHaveLength(2);
+    expect(result.islands.map((i) => ({ name: i.name, color: i.colorToken, status: i.status }))).toEqual([
+      { name: 'Trabalho', color: 'blue', status: 'parked' },
+      { name: 'GitHub', color: 'purple', status: 'parked' },
+    ]);
+    expect(result.savedCount).toBe(3);
+    expect(result.closedCount).toBe(3);
+
+    // Only tabIds 1, 2, 3 were closed; unselected tab 4 stays open!
+    expect(adapter.closedTabIds).toEqual([1, 2, 3]);
+    expect(adapter.openTabs.map((t) => t.tabId)).toEqual([4]);
+
+    // Dexie + syncOutbox contain 2 islands + 3 island_tabs = 5 entries
+    const outbox = await db.syncOutbox.toArray();
+    expect(outbox).toHaveLength(5);
   });
 });

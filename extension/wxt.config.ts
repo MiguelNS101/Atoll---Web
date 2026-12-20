@@ -36,6 +36,11 @@ export default defineConfig({
       browser === 'firefox'
         ? ['storage', 'tabs']
         : ['storage', 'tabs', 'sidePanel', 'tabGroups'],
+    ...(browser === 'firefox'
+      ? {
+          optional_permissions: ['tabGroups'],
+        }
+      : {}),
     action: {
       default_title: 'Abrir Atoll',
     },

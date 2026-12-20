@@ -355,6 +355,122 @@ export async function captureAndParkTabsUseCase(
   };
 }
 
+export interface CaptureGroupedBucketInput {
+  name: string;
+  colorToken: Island['colorToken'];
+  tabs: OpenBrowserTab[];
+}
+
+export interface CaptureGroupedTabsOptions {
+  buckets: CaptureGroupedBucketInput[];
+  closeAfterSave: boolean;
+  sourceDevice: string;
+}
+
+export interface CaptureGroupedTabsResult {
+  islands: Island[];
+  savedCount: number;
+  updatedCount: number;
+  closedCount: number;
+}
+
+/**
+ * Captures multiple separated browser groups / islands into individual Atoll islands
+ * (persisting every island + tab into Dexie + syncOutbox) and closes ONLY the selected
+ * captured browser tab IDs in a single safe call when `closeAfterSave` is enabled.
+ */
+export async function captureGroupedTabsUseCase(
+  db: AtollDatabase,
+  adapter: BrowserTabsAdapter,
+  options: CaptureGroupedTabsOptions,
+  nowMs: number = Date.now(),
+): Promise<CaptureGroupedTabsResult> {
+  const createdIslands: Island[] = [];
+  const allCapturedTabIds: number[] = [];
+  let totalSaved = 0;
+  let totalUpdated = 0;
+
+  for (let i = 0; i < options.buckets.length; i += 1) {
+    const bucket = options.buckets[i];
+    if (bucket.tabs.length === 0) {
+      continue;
+    }
+
+    const uniqueBatchTabs: OpenBrowserTab[] = [];
+    const seenCanonicals = new Set<string>();
+    const bucketTabIds: number[] = [];
+
+    for (const tab of bucket.tabs) {
+      let canonicalUrl: string;
+      try {
+        canonicalUrl = normalizeUrl(tab.url).canonicalUrl;
+      } catch {
+        continue;
+      }
+
+      bucketTabIds.push(tab.tabId);
+
+      if (!seenCanonicals.has(canonicalUrl)) {
+        seenCanonicals.add(canonicalUrl);
+        uniqueBatchTabs.push(tab);
+      }
+    }
+
+    if (uniqueBatchTabs.length === 0) {
+      continue;
+    }
+
+    const timestamp = nowMs + i;
+    const island = await createIslandUseCase(
+      db,
+      {
+        name: bucket.name,
+        colorToken: bucket.colorToken,
+        status: options.closeAfterSave ? 'parked' : 'active',
+      },
+      timestamp,
+    );
+
+    for (const tab of uniqueBatchTabs) {
+      const result = await addTabToIslandUseCase(
+        db,
+        island.id,
+        {
+          url: tab.url,
+          title: tab.title,
+          faviconUrl: tab.faviconUrl,
+          isPinned: tab.pinned,
+          sourceDevice: options.sourceDevice,
+        },
+        timestamp,
+      );
+
+      if (result.status === 'created') {
+        totalSaved += 1;
+      } else {
+        totalUpdated += 1;
+      }
+    }
+
+    createdIslands.push(island);
+    allCapturedTabIds.push(...bucketTabIds);
+  }
+
+  let closedCount = 0;
+  if (options.closeAfterSave && allCapturedTabIds.length > 0) {
+    const uniqueIdsToClose = Array.from(new Set(allCapturedTabIds));
+    await adapter.closeTabsSafely(uniqueIdsToClose);
+    closedCount = uniqueIdsToClose.length;
+  }
+
+  return {
+    islands: createdIslands,
+    savedCount: totalSaved,
+    updatedCount: totalUpdated,
+    closedCount,
+  };
+}
+
 export async function restoreIslandUseCase(
   db: AtollDatabase,
   adapter: BrowserTabsAdapter,

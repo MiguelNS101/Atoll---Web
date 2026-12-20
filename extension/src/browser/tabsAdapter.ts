@@ -1,5 +1,9 @@
 import type { ColorToken, Island } from '../core/types';
 
+export type IslandColorToken = ColorToken;
+
+export const UNGROUPED_TAB_GROUP_ID = -1;
+
 export interface OpenBrowserTab {
   tabId: number;
   windowId: number;
@@ -8,8 +12,17 @@ export interface OpenBrowserTab {
   faviconUrl: string | null;
   pinned: boolean;
   active: boolean;
-  groupId: number | null;
+  groupId?: number | null;
   index: number;
+}
+
+export type BrowserTab = OpenBrowserTab;
+
+export interface BrowserTabGroup {
+  id: number;
+  title: string;
+  color: string;
+  collapsed: boolean;
 }
 
 export interface TabGroupMeta {
@@ -25,6 +38,7 @@ export interface OpenTabsAsGroupResult {
 export interface BrowserTabsAdapter {
   supportsTabGroups(): boolean;
   getCurrentWindowTabs(): Promise<OpenBrowserTab[]>;
+  getCurrentWindowTabGroups(): Promise<BrowserTabGroup[]>;
   getActiveTab(): Promise<OpenBrowserTab | null>;
   openTab(url: string, options?: { active?: boolean; pinned?: boolean }): Promise<number | null>;
   openTabsAsGroup(
@@ -34,6 +48,8 @@ export interface BrowserTabsAdapter {
   focusTab(tabId: number): Promise<void>;
   closeTabsSafely(tabIds: number[]): Promise<void>;
 }
+
+export type TabsAdapter = BrowserTabsAdapter;
 
 const WEB_URL_REGEX = /^https?:\/\//i;
 
@@ -48,6 +64,34 @@ const COLOR_TOKEN_TO_NATIVE_GROUP_COLOR: Record<ColorToken, string> = {
   yellow: 'yellow',
 };
 
+const BROWSER_GROUP_COLOR_MAP: Record<string, IslandColorToken> = {
+  blue: 'blue',
+  red: 'red',
+  yellow: 'yellow',
+  green: 'green',
+  pink: 'pink',
+  purple: 'purple',
+  cyan: 'cyan',
+  orange: 'orange',
+  grey: 'blue',
+  gray: 'blue',
+  turquoise: 'cyan',
+  teal: 'cyan',
+  magenta: 'pink',
+};
+
+/**
+ * Pure mapper converting Chromium / Opera / Firefox native tabGroup colors
+ * into one of Atoll's 8 `islandPalette` color tokens.
+ */
+export function mapBrowserGroupColorToToken(color?: string): IslandColorToken {
+  if (!color) {
+    return 'blue';
+  }
+  const normalized = color.trim().toLowerCase();
+  return BROWSER_GROUP_COLOR_MAP[normalized] ?? 'blue';
+}
+
 interface RawBrowserTab {
   id?: number;
   windowId?: number;
@@ -61,6 +105,14 @@ interface RawBrowserTab {
   index?: number;
 }
 
+interface RawBrowserTabGroup {
+  id?: number;
+  windowId?: number;
+  title?: string;
+  color?: string;
+  collapsed?: boolean;
+}
+
 export interface BrowserTabEventTarget {
   addListener?: (fn: () => void) => void;
   removeListener?: (fn: () => void) => void;
@@ -69,6 +121,9 @@ export interface BrowserTabEventTarget {
 export interface BrowserWithOptionalTabGroups {
   runtime?: {
     id?: string;
+  };
+  windows?: {
+    WINDOW_ID_CURRENT?: number;
   };
   tabs?: {
     query?: (queryInfo: Record<string, unknown>) => Promise<RawBrowserTab[]>;
@@ -81,10 +136,15 @@ export interface BrowserWithOptionalTabGroups {
     onUpdated?: BrowserTabEventTarget;
   };
   tabGroups?: {
+    TAB_GROUP_ID_NONE?: number;
+    query?: (queryInfo: Record<string, unknown>) => Promise<RawBrowserTabGroup[]>;
     update?: (
       groupId: number,
       updateProperties: { title?: string; color?: string; collapsed?: boolean },
     ) => Promise<unknown>;
+    onCreated?: BrowserTabEventTarget;
+    onRemoved?: BrowserTabEventTarget;
+    onUpdated?: BrowserTabEventTarget;
   };
 }
 
@@ -136,7 +196,10 @@ function mapRawTab(raw: RawBrowserTab): OpenBrowserTab | null {
         : null,
     pinned: Boolean(raw.pinned),
     active: Boolean(raw.active),
-    groupId: typeof raw.groupId === 'number' && raw.groupId >= 0 ? raw.groupId : null,
+    groupId:
+      typeof raw.groupId === 'number' && raw.groupId >= 0
+        ? raw.groupId
+        : UNGROUPED_TAB_GROUP_ID,
     index: typeof raw.index === 'number' ? raw.index : 0,
   };
 }
@@ -155,6 +218,7 @@ export function createWebPreviewTabsAdapter(): BrowserTabsAdapter {
   return {
     supportsTabGroups: () => false,
     getCurrentWindowTabs: async () => [],
+    getCurrentWindowTabGroups: async () => [],
     getActiveTab: async () => null,
     openTab: async (url: string) => {
       openExternalSafe(url);
@@ -204,6 +268,40 @@ export function createWebExtensionTabsAdapter(): BrowserTabsAdapter {
     }
 
     return mapped.sort((a, b) => a.index - b.index);
+  };
+
+  const getCurrentWindowTabGroups = async (): Promise<BrowserTabGroup[]> => {
+    const api = getExtensionBrowserApi();
+    if (!api || typeof api.tabGroups?.query !== 'function') {
+      return [];
+    }
+
+    try {
+      const queryInfo =
+        typeof api.windows?.WINDOW_ID_CURRENT === 'number'
+          ? { windowId: api.windows.WINDOW_ID_CURRENT }
+          : {};
+      const rawGroups = await api.tabGroups.query(queryInfo);
+      if (!Array.isArray(rawGroups)) {
+        return [];
+      }
+
+      const mapped: BrowserTabGroup[] = [];
+      for (const raw of rawGroups) {
+        if (typeof raw?.id !== 'number' || raw.id < 0) {
+          continue;
+        }
+        mapped.push({
+          id: raw.id,
+          title: typeof raw.title === 'string' ? raw.title : '',
+          color: typeof raw.color === 'string' ? raw.color : 'grey',
+          collapsed: Boolean(raw.collapsed),
+        });
+      }
+      return mapped;
+    } catch {
+      return [];
+    }
   };
 
   const getActiveTab = async (): Promise<OpenBrowserTab | null> => {
@@ -329,6 +427,7 @@ export function createWebExtensionTabsAdapter(): BrowserTabsAdapter {
   return {
     supportsTabGroups,
     getCurrentWindowTabs,
+    getCurrentWindowTabGroups,
     getActiveTab,
     openTab,
     openTabsAsGroup,

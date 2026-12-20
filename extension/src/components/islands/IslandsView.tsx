@@ -9,7 +9,7 @@ import { atollDb } from '../../db/atollDb';
 import { createIslandUseCase } from '../../db/useCases/islands';
 import { useIslandsWithTabs } from '../../hooks/useIslands';
 import { useTheme } from '../../theme/ThemeProvider';
-import { CaptureTabsSheet, ISLAND_COLOR_TOKENS } from './CaptureTabsSheet';
+import { CaptureTabsModal, ISLAND_COLOR_TOKENS } from './CaptureTabsModal';
 import { IslandCard } from './IslandCard';
 
 interface IslandsViewProps {
@@ -184,9 +184,9 @@ export function IslandsView({
         </div>
       ) : null}
 
-      {/* Capture Tabs Sheet */}
+      {/* Capture Tabs Modal */}
       {showCaptureSheet ? (
-        <CaptureTabsSheet
+        <CaptureTabsModal
           islands={islands}
           deviceId={deviceId}
           adapter={adapter}
