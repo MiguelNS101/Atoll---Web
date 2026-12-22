@@ -1,30 +1,239 @@
 import { inferTitleFromUrl, normalizeUrl } from '../core/urlNormalizer';
 import type { AtollDatabase } from '../db/atollDb';
+import { getOrCreateDeviceId } from '../db/localSettings';
 import { softDeleteEntity, upsertIslandTab } from '../db/outboxRepository';
+import { addTabToIslandUseCase } from '../db/useCases/islands';
 import {
+  addTabToBinding,
+  findBindingByBrowserGroupId,
   findBindingByBrowserTabId,
+  isIslandMarkedAsOpening,
   isTabMarkedAsParking,
   removeTabFromBinding,
 } from './islandSessionStore';
 
-const WEB_URL_REGEX = /^https?:\/\//i;
+export const LIVE_ISLANDS_CHANNEL = 'atoll.islands.live';
+
+export interface LiveTabCreatedInfo {
+  id?: number;
+  incognito?: boolean;
+  groupId?: number | null;
+  url?: string;
+  pendingUrl?: string;
+  title?: string;
+  favIconUrl?: string;
+  pinned?: boolean;
+}
 
 export interface LiveTabUpdateChangeInfo {
   status?: string;
   url?: string;
   title?: string;
   favIconUrl?: string;
+  groupId?: number;
 }
 
 export interface LiveTabSnapshot {
+  id?: number;
+  incognito?: boolean;
+  groupId?: number | null;
   url?: string;
+  pendingUrl?: string;
   title?: string;
   favIconUrl?: string;
+  pinned?: boolean;
+}
+
+export interface LiveSyncHandlerOptions {
+  sourceDevice?: string;
+  nowMs?: number;
+}
+
+const tabEventQueues = new Map<number, Promise<unknown>>();
+
+function runWithTabLock<T>(tabId: number, fn: () => Promise<T>): Promise<T> {
+  const prev = tabEventQueues.get(tabId) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  const cleanup = next.then(
+    () => {
+      if (tabEventQueues.get(tabId) === cleanup) {
+        tabEventQueues.delete(tabId);
+      }
+    },
+    () => {
+      if (tabEventQueues.get(tabId) === cleanup) {
+        tabEventQueues.delete(tabId);
+      }
+    },
+  );
+  tabEventQueues.set(tabId, cleanup);
+  return next;
+}
+
+export function notifyIslandsMutated(at: number = Date.now()): void {
+  try {
+    if (typeof BroadcastChannel !== 'undefined') {
+      const channel = new BroadcastChannel(LIVE_ISLANDS_CHANNEL);
+      channel.postMessage({ type: 'islands-mutated', at });
+      channel.close();
+    }
+  } catch {
+    // Ignore when BroadcastChannel is unavailable
+  }
+}
+
+/**
+ * Returns true ONLY for standard `http://` or `https://` web URLs (non-incognito),
+ * ignoring internal browser pages (`chrome://`, `opera://`, `edge://`, `about:`,
+ * `chrome-extension://`, `moz-extension://`) and empty strings.
+ */
+export function isTrackableWebUrl(url?: string, incognito?: boolean): url is string {
+  if (incognito) {
+    return false;
+  }
+  if (typeof url !== 'string') {
+    return false;
+  }
+  const trimmed = url.trim();
+  if (!/^https?:\/\//i.test(trimmed)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      parsed.hostname.length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function resolveSourceDevice(explicit?: string): Promise<string> {
+  if (explicit && explicit.trim().length > 0) {
+    return explicit.trim();
+  }
+  try {
+    return await getOrCreateDeviceId();
+  } catch {
+    return 'browser-extension';
+  }
+}
+
+async function addBrowserTabToBoundIsland(
+  db: AtollDatabase,
+  islandId: string,
+  browserTabId: number,
+  url: string,
+  meta: { title?: string; favIconUrl?: string; pinned?: boolean },
+  nowMs: number,
+  explicitSourceDevice?: string,
+): Promise<boolean> {
+  if (await isIslandMarkedAsOpening(islandId)) {
+    return false;
+  }
+
+  const island = await db.islands.get(islandId);
+  if (!island || island.deletedAt !== null || island.status !== 'active') {
+    return false;
+  }
+
+  const sourceDevice = await resolveSourceDevice(explicitSourceDevice);
+  const result = await addTabToIslandUseCase(
+    db,
+    island.id,
+    {
+      url,
+      title: meta.title,
+      faviconUrl: meta.favIconUrl ?? null,
+      isPinned: Boolean(meta.pinned),
+      sourceDevice,
+    },
+    nowMs,
+  );
+
+  await addTabToBinding(island.id, result.tab.id, browserTabId);
+  return true;
+}
+
+/**
+ * Handles `tabs.onCreated` for live-bound active islands:
+ * - Ignores incognito tabs, ungrouped tabs, non-web URLs (e.g. `opera://startpage`),
+ *   and islands currently locked in `openingIslandIds`.
+ * - Adds new trackable web tabs opened inside a bound Tab Island / Tab Group
+ *   directly into Dexie + `syncOutbox` and binds them in `islandSessionStore`.
+ */
+export async function handleBrowserTabCreated(
+  db: AtollDatabase,
+  tab: LiveTabCreatedInfo,
+  options: LiveSyncHandlerOptions = {},
+): Promise<boolean> {
+  const browserTabId = tab.id;
+  if (typeof browserTabId !== 'number' || !Number.isInteger(browserTabId)) {
+    return false;
+  }
+
+  if (tab.incognito) {
+    return false;
+  }
+
+  const groupId = tab.groupId;
+  if (typeof groupId !== 'number' || !Number.isInteger(groupId) || groupId <= -1) {
+    return false;
+  }
+
+  const nowMs = options.nowMs ?? Date.now();
+
+  return runWithTabLock(browserTabId, async () => {
+    if (await isTabMarkedAsParking(browserTabId)) {
+      return false;
+    }
+
+    const groupMatch = await findBindingByBrowserGroupId(groupId);
+    if (!groupMatch) {
+      return false;
+    }
+
+    if (await isIslandMarkedAsOpening(groupMatch.islandId)) {
+      return false;
+    }
+
+    const candidateUrl = tab.url || tab.pendingUrl;
+    if (!isTrackableWebUrl(candidateUrl, tab.incognito)) {
+      return false;
+    }
+
+    const alreadyMapped = Object.values(groupMatch.binding.tabMap).includes(browserTabId);
+    if (alreadyMapped) {
+      return false;
+    }
+
+    const added = await addBrowserTabToBoundIsland(
+      db,
+      groupMatch.islandId,
+      browserTabId,
+      candidateUrl,
+      {
+        title: tab.title,
+        favIconUrl: tab.favIconUrl,
+        pinned: tab.pinned,
+      },
+      nowMs,
+      options.sourceDevice,
+    );
+
+    if (added) {
+      notifyIslandsMutated(nowMs);
+    }
+
+    return added;
+  });
 }
 
 /**
  * Handles `tabs.onRemoved` for live-bound active islands:
- * - Ignores tabs temporarily locked by `markTabsAsParking` (Estacionar flow).
+ * - Ignores tabs temporarily locked by `markTabsAsParking` (Estacionar flow)
+ *   or belonging to islands currently in `openingIslandIds`.
  * - Otherwise soft-deletes the corresponding `island_tab` in Dexie + `syncOutbox`
  *   and removes it from the local session binding.
  */
@@ -37,36 +246,48 @@ export async function handleBrowserTabRemoved(
     return false;
   }
 
-  if (await isTabMarkedAsParking(browserTabId)) {
-    return false;
-  }
+  return runWithTabLock(browserTabId, async () => {
+    if (await isTabMarkedAsParking(browserTabId)) {
+      return false;
+    }
 
-  const found = await findBindingByBrowserTabId(browserTabId);
-  if (!found) {
-    return false;
-  }
+    const found = await findBindingByBrowserTabId(browserTabId);
+    if (!found) {
+      return false;
+    }
 
-  const island = await db.islands.get(found.islandId);
-  await removeTabFromBinding(found.islandId, found.islandTabId);
+    if (await isIslandMarkedAsOpening(found.islandId)) {
+      return false;
+    }
 
-  if (!island || island.deletedAt !== null || island.status !== 'active') {
-    return false;
-  }
+    const island = await db.islands.get(found.islandId);
+    const removedTabId = (await removeTabFromBinding(found.islandId, browserTabId)) ?? found.islandTabId;
 
-  const existingTab = await db.islandTabs.get(found.islandTabId);
-  if (!existingTab || existingTab.deletedAt !== null) {
-    return false;
-  }
+    if (!island || island.deletedAt !== null || island.status !== 'active') {
+      return false;
+    }
 
-  await softDeleteEntity(db, 'island_tab', found.islandTabId, nowMs);
-  return true;
+    const existingTab = await db.islandTabs.get(removedTabId);
+    if (!existingTab || existingTab.deletedAt !== null) {
+      return false;
+    }
+
+    await softDeleteEntity(db, 'island_tab', removedTabId, nowMs);
+    notifyIslandsMutated(nowMs);
+    return true;
+  });
 }
 
 /**
  * Handles `tabs.onUpdated` for live-bound active islands:
- * - When a bound tab finishes loading (`status === 'complete'`) on an `http(s)://` URL,
- *   updates `url`, `canonicalUrl`, `title`, `domain` (and `faviconUrl`) in Dexie + `syncOutbox`
- *   if anything changed.
+ * - Immediately ignores tabs in `parkingTabIds` or incognito tabs.
+ * - Case A (`changeInfo.groupId !== undefined`): handles tabs dragged out of a bound
+ *   active island (soft-delete + unbind) and/or dragged into a bound active island
+ *   (add to island + bind).
+ * - Case B (`changeInfo.status === 'complete'` or `changeInfo.url !== undefined`):
+ *   - If already bound: updates `url`, `canonicalUrl`, `title`, `domain`, `faviconUrl`.
+ *   - If not bound yet, but `tab.groupId > -1` matches a bound active island (e.g. `+`
+ *     button -> Speed Dial -> navigated to web URL): adds and binds the tab automatically.
  */
 export async function handleBrowserTabUpdated(
   db: AtollDatabase,
@@ -74,81 +295,196 @@ export async function handleBrowserTabUpdated(
   changeInfo: LiveTabUpdateChangeInfo,
   tab?: LiveTabSnapshot,
   nowMs: number = Date.now(),
+  options: Omit<LiveSyncHandlerOptions, 'nowMs'> = {},
 ): Promise<boolean> {
   if (!Number.isInteger(browserTabId)) {
     return false;
   }
 
-  if (changeInfo.status !== 'complete') {
+  if (tab?.incognito) {
     return false;
   }
 
-  const rawUrl = tab?.url ?? changeInfo.url;
-  if (typeof rawUrl !== 'string' || !WEB_URL_REGEX.test(rawUrl)) {
-    return false;
-  }
+  return runWithTabLock(browserTabId, async () => {
+    if (await isTabMarkedAsParking(browserTabId)) {
+      return false;
+    }
 
-  if (await isTabMarkedAsParking(browserTabId)) {
-    return false;
-  }
+    let mutated = false;
 
-  const found = await findBindingByBrowserTabId(browserTabId);
-  if (!found) {
-    return false;
-  }
+    // Case A: Tab moved between Tab Groups / Tab Islands (drag in / drag out)
+    if (changeInfo.groupId !== undefined) {
+      const nextGroupId =
+        typeof changeInfo.groupId === 'number'
+          ? changeInfo.groupId
+          : typeof tab?.groupId === 'number'
+            ? tab.groupId
+            : -1;
 
-  const island = await db.islands.get(found.islandId);
-  if (!island || island.deletedAt !== null || island.status !== 'active') {
-    return false;
-  }
+      const prevBinding = await findBindingByBrowserTabId(browserTabId);
+      if (prevBinding && nextGroupId !== prevBinding.binding.browserGroupId) {
+        if (!(await isIslandMarkedAsOpening(prevBinding.islandId))) {
+          const prevIsland = await db.islands.get(prevBinding.islandId);
+          if (prevIsland && prevIsland.deletedAt === null && prevIsland.status === 'active') {
+            const removedIslandTabId =
+              (await removeTabFromBinding(prevBinding.islandId, browserTabId)) ??
+              prevBinding.islandTabId;
+            const existingPrevTab = await db.islandTabs.get(removedIslandTabId);
+            if (existingPrevTab && existingPrevTab.deletedAt === null) {
+              await softDeleteEntity(db, 'island_tab', removedIslandTabId, nowMs);
+              mutated = true;
+            }
+          }
+        }
+      }
 
-  const existingTab = await db.islandTabs.get(found.islandTabId);
-  if (!existingTab || existingTab.deletedAt !== null) {
-    return false;
-  }
+      if (nextGroupId > -1) {
+        const targetGroup = await findBindingByBrowserGroupId(nextGroupId);
+        if (targetGroup && !(await isIslandMarkedAsOpening(targetGroup.islandId))) {
+          const alreadyInTarget = Object.values(targetGroup.binding.tabMap).includes(
+            browserTabId,
+          );
+          const candidateUrl = tab?.url || tab?.pendingUrl || changeInfo.url;
+          if (!alreadyInTarget && isTrackableWebUrl(candidateUrl, tab?.incognito)) {
+            const added = await addBrowserTabToBoundIsland(
+              db,
+              targetGroup.islandId,
+              browserTabId,
+              candidateUrl,
+              {
+                title: tab?.title ?? changeInfo.title,
+                favIconUrl: tab?.favIconUrl ?? changeInfo.favIconUrl,
+                pinned: tab?.pinned,
+              },
+              nowMs,
+              options.sourceDevice,
+            );
+            if (added) {
+              mutated = true;
+            }
+          }
+        }
+      }
 
-  let normalized;
-  try {
-    normalized = normalizeUrl(rawUrl);
-  } catch {
-    return false;
-  }
+      if (changeInfo.status !== 'complete' && changeInfo.url === undefined) {
+        if (mutated) {
+          notifyIslandsMutated(nowMs);
+        }
+        return mutated;
+      }
+    }
 
-  const rawTitle = (tab?.title ?? changeInfo.title ?? '').trim();
-  const urlChanged = existingTab.canonicalUrl !== normalized.canonicalUrl;
-  const nextTitle =
-    rawTitle.length > 0
-      ? rawTitle
-      : urlChanged
-        ? inferTitleFromUrl(normalized)
-        : existingTab.title;
-  const rawFavicon = (tab?.favIconUrl ?? changeInfo.favIconUrl ?? '').trim();
-  const nextFaviconUrl = rawFavicon.length > 0 ? rawFavicon : existingTab.faviconUrl;
+    // Case B: Navigation / load completion inside a bound active island
+    const isLoadOrUrlEvent =
+      changeInfo.status === 'complete' || changeInfo.url !== undefined;
+    if (!isLoadOrUrlEvent) {
+      if (mutated) {
+        notifyIslandsMutated(nowMs);
+      }
+      return mutated;
+    }
 
-  const hasChanged =
-    existingTab.url !== normalized.url ||
-    existingTab.canonicalUrl !== normalized.canonicalUrl ||
-    existingTab.title !== nextTitle ||
-    existingTab.domain !== normalized.domain ||
-    existingTab.faviconUrl !== nextFaviconUrl;
+    const candidateUrl = tab?.url || changeInfo.url || tab?.pendingUrl;
+    if (!isTrackableWebUrl(candidateUrl, tab?.incognito)) {
+      if (mutated) {
+        notifyIslandsMutated(nowMs);
+      }
+      return mutated;
+    }
 
-  if (!hasChanged) {
-    return false;
-  }
+    const found = await findBindingByBrowserTabId(browserTabId);
+    if (found) {
+      if (await isIslandMarkedAsOpening(found.islandId)) {
+        return mutated;
+      }
 
-  await upsertIslandTab(
-    db,
-    {
-      ...existingTab,
-      url: normalized.url,
-      canonicalUrl: normalized.canonicalUrl,
-      title: nextTitle,
-      domain: normalized.domain,
-      faviconUrl: nextFaviconUrl,
-      updatedAt: nowMs,
-    },
-    nowMs,
-  );
+      const island = await db.islands.get(found.islandId);
+      if (!island || island.deletedAt !== null || island.status !== 'active') {
+        return mutated;
+      }
 
-  return true;
+      const existingTab = await db.islandTabs.get(found.islandTabId);
+      if (!existingTab || existingTab.deletedAt !== null) {
+        return mutated;
+      }
+
+      let normalized;
+      try {
+        normalized = normalizeUrl(candidateUrl);
+      } catch {
+        return mutated;
+      }
+
+      const rawTitle = (tab?.title ?? changeInfo.title ?? '').trim();
+      const urlChanged = existingTab.canonicalUrl !== normalized.canonicalUrl;
+      const nextTitle =
+        rawTitle.length > 0
+          ? rawTitle
+          : urlChanged
+            ? inferTitleFromUrl(normalized)
+            : existingTab.title;
+      const rawFavicon = (tab?.favIconUrl ?? changeInfo.favIconUrl ?? '').trim();
+      const nextFaviconUrl = rawFavicon.length > 0 ? rawFavicon : existingTab.faviconUrl;
+
+      const hasChanged =
+        existingTab.url !== normalized.url ||
+        existingTab.canonicalUrl !== normalized.canonicalUrl ||
+        existingTab.title !== nextTitle ||
+        existingTab.domain !== normalized.domain ||
+        existingTab.faviconUrl !== nextFaviconUrl;
+
+      if (hasChanged) {
+        await upsertIslandTab(
+          db,
+          {
+            ...existingTab,
+            url: normalized.url,
+            canonicalUrl: normalized.canonicalUrl,
+            title: nextTitle,
+            domain: normalized.domain,
+            faviconUrl: nextFaviconUrl,
+            updatedAt: nowMs,
+          },
+          nowMs,
+        );
+        mutated = true;
+      }
+    } else {
+      // Tab is not bound yet, but resides inside a bound active group (e.g. '+' button -> Speed Dial -> URL)
+      const effectiveGroupId =
+        typeof tab?.groupId === 'number'
+          ? tab.groupId
+          : typeof changeInfo.groupId === 'number'
+            ? changeInfo.groupId
+            : -1;
+
+      if (effectiveGroupId > -1) {
+        const groupMatch = await findBindingByBrowserGroupId(effectiveGroupId);
+        if (groupMatch && !(await isIslandMarkedAsOpening(groupMatch.islandId))) {
+          const added = await addBrowserTabToBoundIsland(
+            db,
+            groupMatch.islandId,
+            browserTabId,
+            candidateUrl,
+            {
+              title: tab?.title ?? changeInfo.title,
+              favIconUrl: tab?.favIconUrl ?? changeInfo.favIconUrl,
+              pinned: tab?.pinned,
+            },
+            nowMs,
+            options.sourceDevice,
+          );
+          if (added) {
+            mutated = true;
+          }
+        }
+      }
+    }
+
+    if (mutated) {
+      notifyIslandsMutated(nowMs);
+    }
+
+    return mutated;
+  });
 }

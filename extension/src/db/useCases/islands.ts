@@ -1,8 +1,10 @@
 import {
   getIslandBinding,
+  markIslandAsOpening,
   markTabsAsParking,
   removeIslandBinding,
   setIslandBinding,
+  unmarkIslandAsOpening,
   unmarkTabsAsParking,
 } from '../../browser/islandSessionStore';
 import type { BrowserTabsAdapter, OpenBrowserTab } from '../../browser/tabsAdapter';
@@ -56,6 +58,10 @@ export interface CaptureAndParkTabsResult {
   savedCount: number;
   updatedCount: number;
   closedCount: number;
+}
+
+export interface RestoreIslandOptions {
+  openingUnlockDelayMs?: number;
 }
 
 export interface RestoreIslandResult {
@@ -560,7 +566,9 @@ export async function restoreIslandUseCase(
   adapter: BrowserTabsAdapter,
   islandId: string,
   nowMs: number = Date.now(),
+  options: RestoreIslandOptions = {},
 ): Promise<RestoreIslandResult> {
+  const openingUnlockDelayMs = options.openingUnlockDelayMs ?? 400;
   const island = await db.islands.get(islandId);
   if (!island || island.deletedAt !== null) {
     throw new Error(`Island not found: ${islandId}`);
@@ -607,53 +615,61 @@ export async function restoreIslandUseCase(
   let resolvedGroupId: number | null = null;
   let resolvedWindowId: number | null = null;
 
-  if (missingTabs.length > 0) {
-    const opened = await adapter.openTabsAsGroup(missingTabs, {
-      title: island.name,
-      colorToken: island.colorToken,
-    });
-    openedCount = opened.openedTabIds.length;
-    groupedNatively = opened.groupedNatively;
-    resolvedGroupId = opened.groupId ?? null;
-    resolvedWindowId = opened.windowId ?? null;
+  await markIslandAsOpening(island.id);
+  try {
+    if (missingTabs.length > 0) {
+      const opened = await adapter.openTabsAsGroup(missingTabs, {
+        title: island.name,
+        colorToken: island.colorToken,
+      });
+      openedCount = opened.openedTabIds.length;
+      groupedNatively = opened.groupedNatively;
+      resolvedGroupId = opened.groupId ?? null;
+      resolvedWindowId = opened.windowId ?? null;
 
-    if (Array.isArray(opened.openedTabs) && opened.openedTabs.length > 0) {
-      for (const entry of opened.openedTabs) {
-        if (entry.islandTabId && Number.isInteger(entry.browserTabId)) {
-          tabMap[entry.islandTabId] = entry.browserTabId;
+      if (Array.isArray(opened.openedTabs) && opened.openedTabs.length > 0) {
+        for (const entry of opened.openedTabs) {
+          if (entry.islandTabId && Number.isInteger(entry.browserTabId)) {
+            tabMap[entry.islandTabId] = entry.browserTabId;
+          }
+        }
+      } else {
+        const pairCount = Math.min(missingTabs.length, opened.openedTabIds.length);
+        for (let i = 0; i < pairCount; i += 1) {
+          const browserTabId = opened.openedTabIds[i];
+          if (Number.isInteger(browserTabId)) {
+            tabMap[missingTabs[i].islandTabId] = browserTabId;
+          }
         }
       }
-    } else {
-      const pairCount = Math.min(missingTabs.length, opened.openedTabIds.length);
-      for (let i = 0; i < pairCount; i += 1) {
-        const browserTabId = opened.openedTabIds[i];
-        if (Number.isInteger(browserTabId)) {
-          tabMap[missingTabs[i].islandTabId] = browserTabId;
-        }
-      }
+    } else if (alreadyOpenTabs.length > 0) {
+      await adapter.focusTab(alreadyOpenTabs[0].tabId);
+      const inferred = inferSessionMetaFromTabs(alreadyOpenTabs);
+      resolvedGroupId = inferred.browserGroupId;
+      resolvedWindowId = inferred.windowId;
     }
-  } else if (alreadyOpenTabs.length > 0) {
-    await adapter.focusTab(alreadyOpenTabs[0].tabId);
-    const inferred = inferSessionMetaFromTabs(alreadyOpenTabs);
-    resolvedGroupId = inferred.browserGroupId;
-    resolvedWindowId = inferred.windowId;
-  }
 
-  await upsertIsland(
-    db,
-    {
-      ...island,
-      status: 'active',
-    },
-    nowMs,
-  );
+    await upsertIsland(
+      db,
+      {
+        ...island,
+        status: 'active',
+      },
+      nowMs,
+    );
 
-  if (Object.keys(tabMap).length > 0) {
-    await setIslandBinding(island.id, {
-      browserGroupId: resolvedGroupId,
-      windowId: resolvedWindowId,
-      tabMap,
-    });
+    if (Object.keys(tabMap).length > 0 || resolvedGroupId !== null) {
+      await setIslandBinding(island.id, {
+        browserGroupId: resolvedGroupId,
+        windowId: resolvedWindowId,
+        tabMap,
+      });
+    }
+  } finally {
+    if (openingUnlockDelayMs > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, openingUnlockDelayMs));
+    }
+    await unmarkIslandAsOpening(island.id);
   }
 
   return {

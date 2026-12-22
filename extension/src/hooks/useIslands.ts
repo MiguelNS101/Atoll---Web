@@ -1,4 +1,6 @@
 import { useLiveQuery } from 'dexie-react-hooks';
+import { useEffect, useState } from 'react';
+import { LIVE_ISLANDS_CHANNEL } from '../browser/liveIslandSync';
 import type { Island, IslandTab } from '../core/types';
 import { atollDb, type AtollDatabase } from '../db/atollDb';
 
@@ -7,6 +9,28 @@ export interface IslandWithTabs extends Island {
 }
 
 export function useIslandsWithTabs(db: AtollDatabase = atollDb): IslandWithTabs[] {
+  const [liveRevision, setLiveRevision] = useState(0);
+
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') {
+      return;
+    }
+
+    let channel: BroadcastChannel | null = null;
+    try {
+      channel = new BroadcastChannel(LIVE_ISLANDS_CHANNEL);
+      channel.onmessage = () => {
+        setLiveRevision((prev) => prev + 1);
+      };
+    } catch {
+      return;
+    }
+
+    return () => {
+      channel?.close();
+    };
+  }, []);
+
   const result = useLiveQuery(async () => {
     const [allIslands, allTabs] = await Promise.all([
       db.islands.toArray(),
@@ -47,7 +71,7 @@ export function useIslandsWithTabs(db: AtollDatabase = atollDb): IslandWithTabs[
       ...island,
       tabs: activeTabsByIsland.get(island.id) ?? [],
     }));
-  }, [db]);
+  }, [db, liveRevision]);
 
   return result ?? [];
 }

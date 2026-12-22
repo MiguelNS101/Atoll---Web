@@ -3,12 +3,19 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   clearIslandSessionStore,
   getIslandBinding,
+  isIslandMarkedAsOpening,
   isTabMarkedAsParking,
+  markIslandAsOpening,
+  markTabsAsParking,
   setIslandBinding,
+  unmarkIslandAsOpening,
+  unmarkTabsAsParking,
 } from '../../browser/islandSessionStore';
 import {
+  handleBrowserTabCreated,
   handleBrowserTabRemoved,
   handleBrowserTabUpdated,
+  isTrackableWebUrl,
 } from '../../browser/liveIslandSync';
 import {
   createWebExtensionTabsAdapter,
@@ -463,5 +470,410 @@ describe('Live Island Binding & Park Flow', () => {
     expect(outbox.every((item) => item.entityType === 'island' || item.entityType === 'island_tab')).toBe(
       true,
     );
+  });
+
+  it('6. Ctrl+Click inside bound island adds pendingUrl tab to Dexie, syncOutbox, and tabMap without duplicating on rapid onUpdated', async () => {
+    const db = createIsolatedDb('atoll_live_ctrl_click');
+    const island = await createIslandUseCase(
+      db,
+      { name: 'Rust Study', colorToken: 'orange', status: 'active' },
+      1_000,
+    );
+    const seedTab = (
+      await addTabToIslandUseCase(
+        db,
+        island.id,
+        { url: 'https://www.rust-lang.org/', title: 'Rust', sourceDevice: 'pc' },
+        1_010,
+      )
+    ).tab;
+
+    await setIslandBinding(island.id, {
+      browserGroupId: 88,
+      windowId: 1,
+      tabMap: { [seedTab.id]: 601 },
+    });
+
+    // Simulate rapid onCreated + onUpdated firing in the same tick for browserTabId 602
+    const [createdResult] = await Promise.all([
+      handleBrowserTabCreated(
+        db,
+        {
+          id: 602,
+          groupId: 88,
+          pendingUrl: 'https://docs.rs/tokio',
+          title: 'tokio - Rust',
+          incognito: false,
+        },
+        { sourceDevice: 'pc', nowMs: 2_000 },
+      ),
+      handleBrowserTabUpdated(
+        db,
+        602,
+        { status: 'complete', url: 'https://docs.rs/tokio' },
+        {
+          id: 602,
+          groupId: 88,
+          url: 'https://docs.rs/tokio',
+          title: 'tokio - Rust',
+          incognito: false,
+        },
+        2_001,
+        { sourceDevice: 'pc' },
+      ),
+    ]);
+
+    expect(createdResult).toBe(true);
+
+    const activeTabs = (await db.islandTabs.where('islandId').equals(island.id).toArray()).filter(
+      (t) => t.deletedAt === null,
+    );
+    expect(activeTabs).toHaveLength(2);
+
+    const addedTab = activeTabs.find((t) => t.canonicalUrl === 'https://docs.rs/tokio');
+    expect(addedTab).toBeDefined();
+    expect(addedTab?.title).toBe('tokio - Rust');
+
+    const outboxEntry = await db.syncOutbox.get(['island_tab', addedTab!.id]);
+    expect(outboxEntry?.operation).toBe('upsert');
+
+    const binding = await getIslandBinding(island.id);
+    expect(binding?.tabMap[addedTab!.id]).toBe(602);
+  });
+
+  it('7. New Tab (+) ignores internal startpage onCreated and adds the tab automatically once navigated to a web URL', async () => {
+    const db = createIsolatedDb('atoll_live_plus_button');
+    const island = await createIslandUseCase(
+      db,
+      { name: 'Desktop Apps', colorToken: 'blue', status: 'active' },
+      1_000,
+    );
+    const seedTab = (
+      await addTabToIslandUseCase(
+        db,
+        island.id,
+        { url: 'https://tauri.app/', title: 'Tauri', sourceDevice: 'pc' },
+        1_010,
+      )
+    ).tab;
+
+    await setIslandBinding(island.id, {
+      browserGroupId: 91,
+      windowId: 1,
+      tabMap: { [seedTab.id]: 701 },
+    });
+
+    // Verify isTrackableWebUrl rejects internal browser URLs & incognito
+    expect(isTrackableWebUrl('opera://startpage')).toBe(false);
+    expect(isTrackableWebUrl('chrome://newtab')).toBe(false);
+    expect(isTrackableWebUrl('about:blank')).toBe(false);
+    expect(isTrackableWebUrl('https://github.com/tauri-apps/tauri', true)).toBe(false);
+    expect(isTrackableWebUrl('https://github.com/tauri-apps/tauri')).toBe(true);
+
+    // Step 1: User clicks '+' inside Tab Island -> opera://startpage is ignored
+    const onCreatedResult = await handleBrowserTabCreated(
+      db,
+      {
+        id: 702,
+        groupId: 91,
+        url: 'opera://startpage',
+        title: 'Speed Dial',
+        incognito: false,
+      },
+      { sourceDevice: 'pc', nowMs: 2_000 },
+    );
+    expect(onCreatedResult).toBe(false);
+
+    const tabsAfterCreate = (
+      await db.islandTabs.where('islandId').equals(island.id).toArray()
+    ).filter((t) => t.deletedAt === null);
+    expect(tabsAfterCreate).toHaveLength(1);
+
+    // Step 2: User types URL and page finishes loading -> automatically added & bound
+    const onUpdatedResult = await handleBrowserTabUpdated(
+      db,
+      702,
+      { status: 'complete' },
+      {
+        id: 702,
+        groupId: 91,
+        url: 'https://github.com/tauri-apps/tauri',
+        title: 'tauri-apps/tauri',
+        incognito: false,
+      },
+      2_500,
+      { sourceDevice: 'pc' },
+    );
+    expect(onUpdatedResult).toBe(true);
+
+    const tabsAfterNav = (
+      await db.islandTabs.where('islandId').equals(island.id).toArray()
+    ).filter((t) => t.deletedAt === null);
+    expect(tabsAfterNav).toHaveLength(2);
+
+    const addedTab = tabsAfterNav.find(
+      (t) => t.canonicalUrl === 'https://github.com/tauri-apps/tauri',
+    );
+    expect(addedTab).toBeDefined();
+    expect(addedTab?.title).toBe('tauri-apps/tauri');
+
+    const outboxEntry = await db.syncOutbox.get(['island_tab', addedTab!.id]);
+    expect(outboxEntry?.operation).toBe('upsert');
+
+    const binding = await getIslandBinding(island.id);
+    expect(binding?.tabMap[addedTab!.id]).toBe(702);
+  });
+
+  it('8. dragging a loose loaded tab into a bound island adds it automatically via changeInfo.groupId', async () => {
+    const db = createIsolatedDb('atoll_live_drag_in');
+    const island = await createIslandUseCase(
+      db,
+      { name: 'Frontend', colorToken: 'purple', status: 'active' },
+      1_000,
+    );
+    const seedTab = (
+      await addTabToIslandUseCase(
+        db,
+        island.id,
+        { url: 'https://react.dev/', title: 'React', sourceDevice: 'pc' },
+        1_010,
+      )
+    ).tab;
+
+    await setIslandBinding(island.id, {
+      browserGroupId: 95,
+      windowId: 1,
+      tabMap: { [seedTab.id]: 801 },
+    });
+
+    const movedIn = await handleBrowserTabUpdated(
+      db,
+      802,
+      { groupId: 95 },
+      {
+        id: 802,
+        groupId: 95,
+        url: 'https://vitejs.dev/guide/',
+        title: 'Vite Guide',
+        incognito: false,
+      },
+      2_000,
+      { sourceDevice: 'pc' },
+    );
+
+    expect(movedIn).toBe(true);
+
+    const activeTabs = (await db.islandTabs.where('islandId').equals(island.id).toArray()).filter(
+      (t) => t.deletedAt === null,
+    );
+    expect(activeTabs).toHaveLength(2);
+
+    const addedTab = activeTabs.find((t) => t.canonicalUrl === 'https://vitejs.dev/guide');
+    expect(addedTab).toBeDefined();
+    expect(addedTab?.title).toBe('Vite Guide');
+
+    const binding = await getIslandBinding(island.id);
+    expect(binding?.tabMap[addedTab!.id]).toBe(802);
+    expect((await db.syncOutbox.get(['island_tab', addedTab!.id]))?.operation).toBe('upsert');
+  });
+
+  it('9. dragging a tab between two active islands removes it from source (soft-delete + outbox) and adds it to target, and dragging out ungroups it', async () => {
+    const db = createIsolatedDb('atoll_live_drag_between');
+    const islandA = await createIslandUseCase(
+      db,
+      { name: 'Ilha A', colorToken: 'cyan', status: 'active' },
+      1_000,
+    );
+    const islandB = await createIslandUseCase(
+      db,
+      { name: 'Ilha B', colorToken: 'green', status: 'active' },
+      1_005,
+    );
+
+    const aTab1 = (
+      await addTabToIslandUseCase(
+        db,
+        islandA.id,
+        { url: 'https://a1.example.com/', title: 'A1', sourceDevice: 'pc' },
+        1_010,
+      )
+    ).tab;
+    const aTab2 = (
+      await addTabToIslandUseCase(
+        db,
+        islandA.id,
+        { url: 'https://movable.example.com/page', title: 'Movable', sourceDevice: 'pc' },
+        1_020,
+      )
+    ).tab;
+    const bTab1 = (
+      await addTabToIslandUseCase(
+        db,
+        islandB.id,
+        { url: 'https://b1.example.com/', title: 'B1', sourceDevice: 'pc' },
+        1_030,
+      )
+    ).tab;
+
+    await setIslandBinding(islandA.id, {
+      browserGroupId: 41,
+      windowId: 1,
+      tabMap: { [aTab1.id]: 901, [aTab2.id]: 902 },
+    });
+    await setIslandBinding(islandB.id, {
+      browserGroupId: 42,
+      windowId: 1,
+      tabMap: { [bTab1.id]: 903 },
+    });
+
+    // Drag tab 902 from Island A (group 41) into Island B (group 42)
+    const transferred = await handleBrowserTabUpdated(
+      db,
+      902,
+      { groupId: 42 },
+      {
+        id: 902,
+        groupId: 42,
+        url: 'https://movable.example.com/page',
+        title: 'Movable',
+        incognito: false,
+      },
+      2_000,
+      { sourceDevice: 'pc' },
+    );
+    expect(transferred).toBe(true);
+
+    // Removed from Island A (soft-delete + outbox delete + unbound)
+    const reloadedATab2 = await db.islandTabs.get(aTab2.id);
+    expect(reloadedATab2?.deletedAt).toBe(2_000);
+    expect((await db.syncOutbox.get(['island_tab', aTab2.id]))?.operation).toBe('delete');
+    expect((await getIslandBinding(islandA.id))?.tabMap).toEqual({ [aTab1.id]: 901 });
+
+    // Added to Island B (active + outbox upsert + bound)
+    const activeTabsB = (
+      await db.islandTabs.where('islandId').equals(islandB.id).toArray()
+    ).filter((t) => t.deletedAt === null);
+    expect(activeTabsB).toHaveLength(2);
+    const movedInB = activeTabsB.find(
+      (t) => t.canonicalUrl === 'https://movable.example.com/page',
+    );
+    expect(movedInB).toBeDefined();
+    expect((await db.syncOutbox.get(['island_tab', movedInB!.id]))?.operation).toBe('upsert');
+    expect((await getIslandBinding(islandB.id))?.tabMap[movedInB!.id]).toBe(902);
+
+    // Drag tab 902 out of Island B completely (ungrouped: groupId = -1)
+    const draggedOut = await handleBrowserTabUpdated(
+      db,
+      902,
+      { groupId: -1 },
+      {
+        id: 902,
+        groupId: -1,
+        url: 'https://movable.example.com/page',
+        title: 'Movable',
+        incognito: false,
+      },
+      3_000,
+      { sourceDevice: 'pc' },
+    );
+    expect(draggedOut).toBe(true);
+    expect((await db.islandTabs.get(movedInB!.id))?.deletedAt).toBe(3_000);
+    expect((await getIslandBinding(islandB.id))?.tabMap).toEqual({ [bTab1.id]: 903 });
+  });
+
+  it('10. openingIslandIds and parkingTabIds locks ignore events without duplicating or deleting tabs', async () => {
+    const db = createIsolatedDb('atoll_live_locks');
+    const island = await createIslandUseCase(
+      db,
+      { name: 'Locked Island', colorToken: 'yellow', status: 'parked' },
+      1_000,
+    );
+    const t1 = (
+      await addTabToIslandUseCase(
+        db,
+        island.id,
+        { url: 'https://locked.example.com/1', title: 'Locked 1', sourceDevice: 'pc' },
+        1_010,
+      )
+    ).tab;
+
+    // 10a. Verify restoreIslandUseCase holds openingIslandIds while openTabsAsGroup executes
+    let wasOpeningDuringOpen = false;
+    const restoreAdapter: BrowserTabsAdapter = {
+      supportsTabGroups: () => true,
+      getCurrentWindowTabs: async () => [],
+      getAllOpenTabs: async () => [],
+      getCurrentWindowTabGroups: async () => [],
+      getActiveTab: async () => null,
+      openTab: async () => null,
+      openTabsAsGroup: async (tabs) => {
+        wasOpeningDuringOpen = await isIslandMarkedAsOpening(island.id);
+        return {
+          openedTabIds: [951],
+          groupedNatively: true,
+          openedTabs: [{ islandTabId: tabs[0].islandTabId, browserTabId: 951 }],
+          groupId: 120,
+          windowId: 1,
+        };
+      },
+      focusTab: async () => {},
+      closeTabsSafely: async () => {},
+    };
+
+    await restoreIslandUseCase(db, restoreAdapter, island.id, 1_500, {
+      openingUnlockDelayMs: 0,
+    });
+    expect(wasOpeningDuringOpen).toBe(true);
+    expect(await isIslandMarkedAsOpening(island.id)).toBe(false);
+
+    // 10b. While openingIslandIds is locked, onCreated / onUpdated / onRemoved are all ignored
+    await markIslandAsOpening(island.id);
+    try {
+      const createdWhileOpening = await handleBrowserTabCreated(
+        db,
+        { id: 952, groupId: 120, url: 'https://extra.example.com/', incognito: false },
+        { sourceDevice: 'pc', nowMs: 2_000 },
+      );
+      const updatedWhileOpening = await handleBrowserTabUpdated(
+        db,
+        952,
+        { status: 'complete', groupId: 120 },
+        { id: 952, groupId: 120, url: 'https://extra.example.com/', incognito: false },
+        2_010,
+        { sourceDevice: 'pc' },
+      );
+      const removedWhileOpening = await handleBrowserTabRemoved(db, 951, 2_020);
+
+      expect(createdWhileOpening).toBe(false);
+      expect(updatedWhileOpening).toBe(false);
+      expect(removedWhileOpening).toBe(false);
+    } finally {
+      await unmarkIslandAsOpening(island.id);
+    }
+
+    // 10c. While parkingTabIds is locked, onUpdated (groupId: -1) and onRemoved are ignored
+    await markTabsAsParking([951]);
+    try {
+      const updatedWhileParking = await handleBrowserTabUpdated(
+        db,
+        951,
+        { groupId: -1 },
+        { id: 951, groupId: -1, url: 'https://locked.example.com/1', incognito: false },
+        2_100,
+        { sourceDevice: 'pc' },
+      );
+      const removedWhileParking = await handleBrowserTabRemoved(db, 951, 2_110);
+
+      expect(updatedWhileParking).toBe(false);
+      expect(removedWhileParking).toBe(false);
+    } finally {
+      await unmarkTabsAsParking([951]);
+    }
+
+    const activeTabs = (await db.islandTabs.where('islandId').equals(island.id).toArray()).filter(
+      (t) => t.deletedAt === null,
+    );
+    expect(activeTabs.map((t) => t.id)).toEqual([t1.id]);
+    expect(activeTabs[0].deletedAt).toBeNull();
   });
 });

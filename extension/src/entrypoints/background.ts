@@ -1,6 +1,8 @@
 import {
+  handleBrowserTabCreated,
   handleBrowserTabRemoved,
   handleBrowserTabUpdated,
+  type LiveTabCreatedInfo,
   type LiveTabSnapshot,
   type LiveTabUpdateChangeInfo,
 } from '../browser/liveIslandSync';
@@ -28,6 +30,9 @@ interface BackgroundBrowserApi {
       windowId?: number,
       options?: { format?: 'jpeg' | 'png'; quality?: number },
     ) => Promise<string>;
+    onCreated?: {
+      addListener: (cb: (tab: LiveTabCreatedInfo) => void) => void;
+    };
     onUpdated?: {
       addListener: (
         cb: (
@@ -109,6 +114,10 @@ export default defineBackground(() => {
         return null;
       }
     },
+  });
+
+  api.tabs?.onCreated?.addListener((tab) => {
+    void handleBrowserTabCreated(atollDb, tab);
   });
 
   api.tabs?.onUpdated?.addListener((tabId, changeInfo, tab) => {
