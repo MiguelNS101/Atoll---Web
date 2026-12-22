@@ -1,3 +1,10 @@
+import {
+  getIslandBinding,
+  markTabsAsParking,
+  removeIslandBinding,
+  setIslandBinding,
+  unmarkTabsAsParking,
+} from '../../browser/islandSessionStore';
 import type { BrowserTabsAdapter, OpenBrowserTab } from '../../browser/tabsAdapter';
 import {
   parseIslandsImportJson,
@@ -57,8 +64,41 @@ export interface RestoreIslandResult {
   groupedNatively: boolean;
 }
 
-export interface ParkOpenIslandTabsResult {
+export interface ParkIslandOptions {
+  nowMs?: number;
+  unmarkDelayMs?: number;
+}
+
+export interface ParkIslandResult {
   closedCount: number;
+  keptCount: number;
+  removedClosedCount: number;
+  updatedCount: number;
+  hadLocalSession: boolean;
+}
+
+export type ParkOpenIslandTabsResult = ParkIslandResult;
+
+function inferSessionMetaFromTabs(tabs: OpenBrowserTab[]): {
+  browserGroupId: number | null;
+  windowId: number | null;
+} {
+  let windowId: number | null = null;
+  const groupIds = new Set<number>();
+
+  for (const tab of tabs) {
+    if (windowId === null && typeof tab.windowId === 'number' && tab.windowId >= 0) {
+      windowId = tab.windowId;
+    }
+    if (typeof tab.groupId === 'number' && tab.groupId >= 0) {
+      groupIds.add(tab.groupId);
+    }
+  }
+
+  return {
+    browserGroupId: groupIds.size === 1 ? Array.from(groupIds)[0] : null,
+    windowId,
+  };
 }
 
 function validateIslandName(rawName: string): string {
@@ -130,6 +170,7 @@ export async function deleteIslandUseCase(
   nowMs: number = Date.now(),
 ): Promise<void> {
   await softDeleteEntity(db, 'island', islandId, nowMs);
+  await removeIslandBinding(islandId);
 }
 
 export async function addTabToIslandUseCase(
@@ -309,6 +350,7 @@ export async function captureAndParkTabsUseCase(
 
   let savedCount = 0;
   let updatedCount = 0;
+  const capturedTabMap: Record<string, number> = {};
 
   for (const tab of uniqueBatchTabs) {
     const result = await addTabToIslandUseCase(
@@ -323,6 +365,8 @@ export async function captureAndParkTabsUseCase(
       },
       nowMs,
     );
+
+    capturedTabMap[result.tab.id] = tab.tabId;
 
     if (result.status === 'created') {
       savedCount += 1;
@@ -345,10 +389,28 @@ export async function captureAndParkTabsUseCase(
       );
     }
 
+    await removeIslandBinding(targetIsland.id);
+
     if (capturedTabIds.length > 0) {
-      await adapter.closeTabsSafely(capturedTabIds);
-      closedCount = capturedTabIds.length;
+      await markTabsAsParking(capturedTabIds);
+      try {
+        await adapter.closeTabsSafely(capturedTabIds);
+        closedCount = capturedTabIds.length;
+      } finally {
+        await unmarkTabsAsParking(capturedTabIds);
+      }
     }
+  } else if (targetIsland.status === 'active' && Object.keys(capturedTabMap).length > 0) {
+    const existingBinding = await getIslandBinding(targetIsland.id);
+    const inferred = inferSessionMetaFromTabs(uniqueBatchTabs);
+    await setIslandBinding(targetIsland.id, {
+      browserGroupId: inferred.browserGroupId ?? existingBinding?.browserGroupId ?? null,
+      windowId: inferred.windowId ?? existingBinding?.windowId ?? null,
+      tabMap: {
+        ...(existingBinding?.tabMap ?? {}),
+        ...capturedTabMap,
+      },
+    });
   }
 
   return {
@@ -435,6 +497,8 @@ export async function captureGroupedTabsUseCase(
       timestamp,
     );
 
+    const bucketTabMap: Record<string, number> = {};
+
     for (const tab of uniqueBatchTabs) {
       const result = await addTabToIslandUseCase(
         db,
@@ -449,11 +513,22 @@ export async function captureGroupedTabsUseCase(
         timestamp,
       );
 
+      bucketTabMap[result.tab.id] = tab.tabId;
+
       if (result.status === 'created') {
         totalSaved += 1;
       } else {
         totalUpdated += 1;
       }
+    }
+
+    if (!options.closeAfterSave && Object.keys(bucketTabMap).length > 0) {
+      const inferred = inferSessionMetaFromTabs(uniqueBatchTabs);
+      await setIslandBinding(island.id, {
+        browserGroupId: inferred.browserGroupId,
+        windowId: inferred.windowId,
+        tabMap: bucketTabMap,
+      });
     }
 
     createdIslands.push(island);
@@ -463,8 +538,13 @@ export async function captureGroupedTabsUseCase(
   let closedCount = 0;
   if (options.closeAfterSave && allCapturedTabIds.length > 0) {
     const uniqueIdsToClose = Array.from(new Set(allCapturedTabIds));
-    await adapter.closeTabsSafely(uniqueIdsToClose);
-    closedCount = uniqueIdsToClose.length;
+    await markTabsAsParking(uniqueIdsToClose);
+    try {
+      await adapter.closeTabsSafely(uniqueIdsToClose);
+      closedCount = uniqueIdsToClose.length;
+    } finally {
+      await unmarkTabsAsParking(uniqueIdsToClose);
+    }
   }
 
   return {
@@ -492,34 +572,40 @@ export async function restoreIslandUseCase(
     .filter((item) => item.deletedAt === null)
     .sort((a, b) => a.sortOrder - b.sortOrder);
 
-  const openTabs = await adapter.getCurrentWindowTabs();
-  const openTabIdByCanonical = new Map<string, number>();
+  const openTabs = adapter.getAllOpenTabs
+    ? await adapter.getAllOpenTabs()
+    : await adapter.getCurrentWindowTabs();
+  const openTabByCanonical = new Map<string, OpenBrowserTab>();
 
   for (const openTab of openTabs) {
     try {
       const canonical = normalizeUrl(openTab.url).canonicalUrl;
-      if (!openTabIdByCanonical.has(canonical)) {
-        openTabIdByCanonical.set(canonical, openTab.tabId);
+      if (!openTabByCanonical.has(canonical)) {
+        openTabByCanonical.set(canonical, openTab);
       }
     } catch {
       // Ignore non-normalizable URLs
     }
   }
 
-  const alreadyOpenTabIds: number[] = [];
-  const missingTabs: Array<{ url: string; pinned?: boolean }> = [];
+  const alreadyOpenTabs: OpenBrowserTab[] = [];
+  const missingTabs: Array<{ islandTabId: string; url: string; pinned?: boolean }> = [];
+  const tabMap: Record<string, number> = {};
 
   for (const tab of islandTabs) {
-    const openTabId = openTabIdByCanonical.get(tab.canonicalUrl);
-    if (openTabId !== undefined) {
-      alreadyOpenTabIds.push(openTabId);
+    const existingOpenTab = openTabByCanonical.get(tab.canonicalUrl);
+    if (existingOpenTab !== undefined) {
+      alreadyOpenTabs.push(existingOpenTab);
+      tabMap[tab.id] = existingOpenTab.tabId;
     } else {
-      missingTabs.push({ url: tab.url, pinned: tab.isPinned });
+      missingTabs.push({ islandTabId: tab.id, url: tab.url, pinned: tab.isPinned });
     }
   }
 
   let openedCount = 0;
   let groupedNatively = false;
+  let resolvedGroupId: number | null = null;
+  let resolvedWindowId: number | null = null;
 
   if (missingTabs.length > 0) {
     const opened = await adapter.openTabsAsGroup(missingTabs, {
@@ -528,8 +614,29 @@ export async function restoreIslandUseCase(
     });
     openedCount = opened.openedTabIds.length;
     groupedNatively = opened.groupedNatively;
-  } else if (alreadyOpenTabIds.length > 0) {
-    await adapter.focusTab(alreadyOpenTabIds[0]);
+    resolvedGroupId = opened.groupId ?? null;
+    resolvedWindowId = opened.windowId ?? null;
+
+    if (Array.isArray(opened.openedTabs) && opened.openedTabs.length > 0) {
+      for (const entry of opened.openedTabs) {
+        if (entry.islandTabId && Number.isInteger(entry.browserTabId)) {
+          tabMap[entry.islandTabId] = entry.browserTabId;
+        }
+      }
+    } else {
+      const pairCount = Math.min(missingTabs.length, opened.openedTabIds.length);
+      for (let i = 0; i < pairCount; i += 1) {
+        const browserTabId = opened.openedTabIds[i];
+        if (Number.isInteger(browserTabId)) {
+          tabMap[missingTabs[i].islandTabId] = browserTabId;
+        }
+      }
+    }
+  } else if (alreadyOpenTabs.length > 0) {
+    await adapter.focusTab(alreadyOpenTabs[0].tabId);
+    const inferred = inferSessionMetaFromTabs(alreadyOpenTabs);
+    resolvedGroupId = inferred.browserGroupId;
+    resolvedWindowId = inferred.windowId;
   }
 
   await upsertIsland(
@@ -541,10 +648,215 @@ export async function restoreIslandUseCase(
     nowMs,
   );
 
+  if (Object.keys(tabMap).length > 0) {
+    await setIslandBinding(island.id, {
+      browserGroupId: resolvedGroupId,
+      windowId: resolvedWindowId,
+      tabMap,
+    });
+  }
+
   return {
     openedCount,
-    alreadyOpenCount: alreadyOpenTabIds.length,
+    alreadyOpenCount: alreadyOpenTabs.length,
     groupedNatively,
+  };
+}
+
+/**
+ * Parks an active island safely:
+ * 1. Reconciles live open browser tabs (by exact `browserTabId` binding first, then `canonicalUrl`).
+ * 2. Protects remote/Android islands: if there is NO local session binding AND 0 open matching tabs,
+ *    preserves 100% of saved tabs and only marks the island as `parked`.
+ * 3. When a local session exists: soft-deletes tabs that were already closed by the user, updates
+ *    URL/title/domain of tabs that navigated, locks `idsToClose` via `markTabsAsParking` BEFORE
+ *    closing 100% of them via `closeTabsSafely`, marks the island `parked`, and clears the binding.
+ */
+export async function parkIslandUseCase(
+  db: AtollDatabase,
+  adapter: BrowserTabsAdapter,
+  islandId: string,
+  options: ParkIslandOptions = {},
+): Promise<ParkIslandResult> {
+  const nowMs = options.nowMs ?? Date.now();
+  const unmarkDelayMs = options.unmarkDelayMs ?? 400;
+
+  const island = await db.islands.get(islandId);
+  if (!island || island.deletedAt !== null) {
+    throw new Error(`Island not found: ${islandId}`);
+  }
+
+  const islandTabs = (
+    await db.islandTabs.where('islandId').equals(islandId).toArray()
+  )
+    .filter((item) => item.deletedAt === null)
+    .sort((a, b) => a.sortOrder - b.sortOrder);
+
+  const binding = await getIslandBinding(islandId);
+  const openTabs = adapter.getAllOpenTabs
+    ? await adapter.getAllOpenTabs()
+    : await adapter.getCurrentWindowTabs();
+
+  const openByTabId = new Map<number, OpenBrowserTab>();
+  const openByCanonical = new Map<string, OpenBrowserTab[]>();
+
+  for (const openTab of openTabs) {
+    openByTabId.set(openTab.tabId, openTab);
+    try {
+      const canonical = normalizeUrl(openTab.url).canonicalUrl;
+      const list = openByCanonical.get(canonical) ?? [];
+      list.push(openTab);
+      openByCanonical.set(canonical, list);
+    } catch {
+      // Ignore non-web URLs
+    }
+  }
+
+  const claimedOpenTabIds = new Set<number>();
+  const matchedPairs: Array<{ islandTab: IslandTab; openTab: OpenBrowserTab }> = [];
+  const unmatchedTabs: IslandTab[] = [];
+
+  // Pass 1: exact browserTabId binding matches take priority (handles navigated URLs!)
+  const pendingFallbackTabs: IslandTab[] = [];
+  for (const islandTab of islandTabs) {
+    const boundBrowserTabId = binding?.tabMap[islandTab.id];
+    if (
+      typeof boundBrowserTabId === 'number' &&
+      !claimedOpenTabIds.has(boundBrowserTabId) &&
+      openByTabId.has(boundBrowserTabId)
+    ) {
+      claimedOpenTabIds.add(boundBrowserTabId);
+      matchedPairs.push({ islandTab, openTab: openByTabId.get(boundBrowserTabId)! });
+    } else {
+      pendingFallbackTabs.push(islandTab);
+    }
+  }
+
+  // Pass 2: fallback canonicalUrl match for tabs without an active session binding
+  for (const islandTab of pendingFallbackTabs) {
+    const candidates = openByCanonical.get(islandTab.canonicalUrl) ?? [];
+    const available = candidates.find((candidate) => !claimedOpenTabIds.has(candidate.tabId));
+    if (available) {
+      claimedOpenTabIds.add(available.tabId);
+      matchedPairs.push({ islandTab, openTab: available });
+    } else {
+      unmatchedTabs.push(islandTab);
+    }
+  }
+
+  const hadLocalSession = binding !== null || matchedPairs.length > 0;
+
+  // Remote / Android island protection: never wipe saved tabs when there was no local session
+  if (!hadLocalSession) {
+    await upsertIsland(
+      db,
+      {
+        ...island,
+        status: 'parked',
+      },
+      nowMs,
+    );
+    return {
+      closedCount: 0,
+      keptCount: islandTabs.length,
+      removedClosedCount: 0,
+      updatedCount: 0,
+      hadLocalSession: false,
+    };
+  }
+
+  let removedClosedCount = 0;
+  for (const missingTab of unmatchedTabs) {
+    await softDeleteEntity(db, 'island_tab', missingTab.id, nowMs);
+    removedClosedCount += 1;
+  }
+
+  let updatedCount = 0;
+  const idsToCloseSet = new Set<number>();
+
+  for (const { islandTab, openTab } of matchedPairs) {
+    idsToCloseSet.add(openTab.tabId);
+    try {
+      const normalized = normalizeUrl(openTab.url);
+      const rawTitle = openTab.title.trim();
+      const urlChanged = islandTab.canonicalUrl !== normalized.canonicalUrl;
+      const nextTitle =
+        rawTitle.length > 0
+          ? rawTitle
+          : urlChanged
+            ? inferTitleFromUrl(normalized)
+            : islandTab.title;
+      const nextFavicon =
+        openTab.faviconUrl && openTab.faviconUrl.trim().length > 0
+          ? openTab.faviconUrl
+          : islandTab.faviconUrl;
+
+      const changed =
+        islandTab.url !== normalized.url ||
+        islandTab.canonicalUrl !== normalized.canonicalUrl ||
+        islandTab.title !== nextTitle ||
+        islandTab.domain !== normalized.domain ||
+        islandTab.faviconUrl !== nextFavicon;
+
+      if (changed) {
+        await upsertIslandTab(
+          db,
+          {
+            ...islandTab,
+            url: normalized.url,
+            canonicalUrl: normalized.canonicalUrl,
+            title: nextTitle,
+            domain: normalized.domain,
+            faviconUrl: nextFavicon,
+            updatedAt: nowMs,
+          },
+          nowMs,
+        );
+        updatedCount += 1;
+      }
+    } catch {
+      // Keep original saved metadata if the browser tab is on a non-web URL
+    }
+  }
+
+  const idsToClose = Array.from(idsToCloseSet);
+
+  // Critical: lock all closing tabIds BEFORE calling closeTabsSafely so tabs.onRemoved
+  // ignores them and never deletes the parked tabs from Dexie / syncOutbox.
+  if (idsToClose.length > 0) {
+    await markTabsAsParking(idsToClose);
+  }
+
+  try {
+    if (idsToClose.length > 0) {
+      await adapter.closeTabsSafely(idsToClose);
+    }
+
+    await upsertIsland(
+      db,
+      {
+        ...island,
+        status: 'parked',
+      },
+      nowMs,
+    );
+
+    await removeIslandBinding(island.id);
+  } finally {
+    if (idsToClose.length > 0) {
+      if (unmarkDelayMs > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, unmarkDelayMs));
+      }
+      await unmarkTabsAsParking(idsToClose);
+    }
+  }
+
+  return {
+    closedCount: idsToClose.length,
+    keptCount: matchedPairs.length,
+    removedClosedCount,
+    updatedCount,
+    hadLocalSession: true,
   };
 }
 
@@ -553,47 +865,12 @@ export async function parkOpenIslandTabsUseCase(
   adapter: BrowserTabsAdapter,
   islandId: string,
   nowMs: number = Date.now(),
-): Promise<ParkOpenIslandTabsResult> {
-  const island = await db.islands.get(islandId);
-  if (!island || island.deletedAt !== null) {
-    throw new Error(`Island not found: ${islandId}`);
-  }
-
-  const islandTabs = (
-    await db.islandTabs.where('islandId').equals(islandId).toArray()
-  ).filter((item) => item.deletedAt === null);
-
-  const islandCanonicals = new Set(islandTabs.map((tab) => tab.canonicalUrl));
-  const openTabs = await adapter.getCurrentWindowTabs();
-
-  const matchingTabIds: number[] = [];
-  for (const openTab of openTabs) {
-    try {
-      const canonical = normalizeUrl(openTab.url).canonicalUrl;
-      if (islandCanonicals.has(canonical)) {
-        matchingTabIds.push(openTab.tabId);
-      }
-    } catch {
-      // Ignore non-web URLs
-    }
-  }
-
-  if (matchingTabIds.length > 0) {
-    await adapter.closeTabsSafely(matchingTabIds);
-  }
-
-  await upsertIsland(
-    db,
-    {
-      ...island,
-      status: 'parked',
-    },
+  options?: Omit<ParkIslandOptions, 'nowMs'>,
+): Promise<ParkIslandResult> {
+  return parkIslandUseCase(db, adapter, islandId, {
     nowMs,
-  );
-
-  return {
-    closedCount: matchingTabIds.length,
-  };
+    unmarkDelayMs: options?.unmarkDelayMs,
+  });
 }
 
 export interface ImportIslandsResult {

@@ -1,4 +1,10 @@
 import {
+  handleBrowserTabRemoved,
+  handleBrowserTabUpdated,
+  type LiveTabSnapshot,
+  type LiveTabUpdateChangeInfo,
+} from '../browser/liveIslandSync';
+import {
   TabPreviewTracker,
   type TrackedTabMeta,
 } from '../browser/tabPreviewTracker';
@@ -10,19 +16,25 @@ import {
   THUMBNAIL_WEBP_QUALITY,
 } from '../db/thumbnailCache';
 
+type BackgroundTabMeta = TrackedTabMeta & LiveTabSnapshot;
+
 interface BackgroundBrowserApi {
   sidePanel?: {
     setPanelBehavior?: (options: { openPanelOnActionClick: boolean }) => Promise<void>;
   };
   tabs?: {
-    get?: (tabId: number) => Promise<TrackedTabMeta>;
+    get?: (tabId: number) => Promise<BackgroundTabMeta>;
     captureVisibleTab?: (
       windowId?: number,
       options?: { format?: 'jpeg' | 'png'; quality?: number },
     ) => Promise<string>;
     onUpdated?: {
       addListener: (
-        cb: (tabId: number, changeInfo: { status?: string; url?: string }, tab: TrackedTabMeta) => void,
+        cb: (
+          tabId: number,
+          changeInfo: LiveTabUpdateChangeInfo,
+          tab: BackgroundTabMeta,
+        ) => void,
       ) => void;
     };
     onRemoved?: {
@@ -101,10 +113,12 @@ export default defineBackground(() => {
 
   api.tabs?.onUpdated?.addListener((tabId, changeInfo, tab) => {
     previewTracker.handleTabUpdated(tabId, changeInfo, tab);
+    void handleBrowserTabUpdated(atollDb, tabId, changeInfo, tab);
   });
 
   api.tabs?.onRemoved?.addListener((tabId) => {
     previewTracker.handleTabRemoved(tabId);
+    void handleBrowserTabRemoved(atollDb, tabId);
   });
 
   api.tabs?.onActivated?.addListener((activeInfo) => {

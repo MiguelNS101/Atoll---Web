@@ -30,19 +30,34 @@ export interface TabGroupMeta {
   colorToken: Island['colorToken'];
 }
 
+export interface OpenTabGroupInput {
+  islandTabId?: string;
+  url: string;
+  pinned?: boolean;
+}
+
+export interface OpenedTabMapping {
+  islandTabId?: string;
+  browserTabId: number;
+}
+
 export interface OpenTabsAsGroupResult {
   openedTabIds: number[];
   groupedNatively: boolean;
+  openedTabs?: OpenedTabMapping[];
+  groupId?: number | null;
+  windowId?: number | null;
 }
 
 export interface BrowserTabsAdapter {
   supportsTabGroups(): boolean;
   getCurrentWindowTabs(): Promise<OpenBrowserTab[]>;
+  getAllOpenTabs?(): Promise<OpenBrowserTab[]>;
   getCurrentWindowTabGroups(): Promise<BrowserTabGroup[]>;
   getActiveTab(): Promise<OpenBrowserTab | null>;
   openTab(url: string, options?: { active?: boolean; pinned?: boolean }): Promise<number | null>;
   openTabsAsGroup(
-    tabs: Array<{ url: string; pinned?: boolean }>,
+    tabs: OpenTabGroupInput[],
     groupMeta: TabGroupMeta,
   ): Promise<OpenTabsAsGroupResult>;
   focusTab(tabId: number): Promise<void>;
@@ -133,6 +148,7 @@ export interface BrowserWithOptionalTabGroups {
     update?: (tabId: number, updateProperties: Record<string, unknown>) => Promise<RawBrowserTab>;
     remove?: (tabIds: number | number[]) => Promise<void>;
     group?: (options: { tabIds: number | number[] }) => Promise<number>;
+    ungroup?: (tabIds: number | number[]) => Promise<void>;
     captureVisibleTab?: (
       windowId?: number,
       options?: { format?: 'jpeg' | 'png'; quality?: number },
@@ -224,6 +240,7 @@ export function createWebPreviewTabsAdapter(): BrowserTabsAdapter {
   return {
     supportsTabGroups: () => false,
     getCurrentWindowTabs: async () => [],
+    getAllOpenTabs: async () => [],
     getCurrentWindowTabGroups: async () => [],
     getActiveTab: async () => null,
     openTab: async (url: string) => {
@@ -275,6 +292,27 @@ export function createWebExtensionTabsAdapter(): BrowserTabsAdapter {
     }
 
     return mapped.sort((a, b) => a.index - b.index);
+  };
+
+  const getAllOpenTabs = async (): Promise<OpenBrowserTab[]> => {
+    const api = getExtensionBrowserApi();
+    if (!api || typeof api.tabs?.query !== 'function') {
+      return [];
+    }
+
+    const rawTabs = await api.tabs.query({});
+    const mapped: OpenBrowserTab[] = [];
+
+    for (const raw of rawTabs) {
+      const tab = mapRawTab(raw);
+      if (tab) {
+        mapped.push(tab);
+      }
+    }
+
+    return mapped.sort((a, b) =>
+      a.windowId !== b.windowId ? a.windowId - b.windowId : a.index - b.index,
+    );
   };
 
   const getCurrentWindowTabGroups = async (): Promise<BrowserTabGroup[]> => {
@@ -346,7 +384,7 @@ export function createWebExtensionTabsAdapter(): BrowserTabsAdapter {
   };
 
   const openTabsAsGroup = async (
-    tabs: Array<{ url: string; pinned?: boolean }>,
+    tabs: OpenTabGroupInput[],
     groupMeta: TabGroupMeta,
   ): Promise<OpenTabsAsGroupResult> => {
     const api = getExtensionBrowserApi();
@@ -355,11 +393,19 @@ export function createWebExtensionTabsAdapter(): BrowserTabsAdapter {
     }
 
     if (tabs.length === 0) {
-      return { openedTabIds: [], groupedNatively: false };
+      return {
+        openedTabIds: [],
+        groupedNatively: false,
+        openedTabs: [],
+        groupId: null,
+        windowId: null,
+      };
     }
 
     const openedTabIds: number[] = [];
+    const openedTabs: OpenedTabMapping[] = [];
     const unpinnedTabIds: number[] = [];
+    let resolvedWindowId: number | null = null;
 
     for (const item of tabs) {
       const pinned = Boolean(item.pinned);
@@ -371,6 +417,13 @@ export function createWebExtensionTabsAdapter(): BrowserTabsAdapter {
 
       if (typeof created?.id === 'number') {
         openedTabIds.push(created.id);
+        openedTabs.push({
+          islandTabId: item.islandTabId,
+          browserTabId: created.id,
+        });
+        if (resolvedWindowId === null && typeof created.windowId === 'number') {
+          resolvedWindowId = created.windowId;
+        }
         if (!pinned) {
           unpinnedTabIds.push(created.id);
         }
@@ -378,6 +431,7 @@ export function createWebExtensionTabsAdapter(): BrowserTabsAdapter {
     }
 
     let groupedNatively = false;
+    let resolvedGroupId: number | null = null;
 
     if (supportsTabGroups() && unpinnedTabIds.length > 0) {
       try {
@@ -387,13 +441,21 @@ export function createWebExtensionTabsAdapter(): BrowserTabsAdapter {
           color: COLOR_TOKEN_TO_NATIVE_GROUP_COLOR[groupMeta.colorToken],
         });
         groupedNatively = true;
+        resolvedGroupId = typeof groupId === 'number' ? groupId : null;
       } catch {
         // Degrade silently when browser declines native grouping (e.g. Opera/Firefox)
         groupedNatively = false;
+        resolvedGroupId = null;
       }
     }
 
-    return { openedTabIds, groupedNatively };
+    return {
+      openedTabIds,
+      groupedNatively,
+      openedTabs,
+      groupId: resolvedGroupId,
+      windowId: resolvedWindowId,
+    };
   };
 
   const focusTab = async (tabId: number): Promise<void> => {
@@ -404,6 +466,18 @@ export function createWebExtensionTabsAdapter(): BrowserTabsAdapter {
     await api.tabs.update(tabId, { active: true });
   };
 
+  const removeTabsWithFallback = async (
+    removeFn: (tabIds: number | number[]) => Promise<void>,
+    ids: number[],
+  ): Promise<void> => {
+    if (ids.length === 0) return;
+    try {
+      await removeFn(ids);
+    } catch {
+      await Promise.allSettled(ids.map((id) => removeFn(id)));
+    }
+  };
+
   const closeTabsSafely = async (tabIds: number[]): Promise<void> => {
     const api = getExtensionBrowserApi();
     const uniqueIds = Array.from(new Set(tabIds.filter((id) => Number.isInteger(id))));
@@ -411,39 +485,64 @@ export function createWebExtensionTabsAdapter(): BrowserTabsAdapter {
       return previewFallback.closeTabsSafely(tabIds);
     }
 
-    let validIdsToClose = uniqueIds;
+    const removeFn = api.tabs.remove;
 
-    if (typeof api.tabs?.query === 'function') {
-      const allWindowTabs = await api.tabs.query({ currentWindow: true });
-      const openWindowTabIds = new Set(
-        allWindowTabs
-          .map((tab) => tab.id)
+    if (typeof api.tabs?.query !== 'function') {
+      await removeTabsWithFallback(removeFn, uniqueIds);
+      return;
+    }
+
+    // Query ALL open tabs across windows so tabs opened/moved across windows are reliably closed
+    const allOpenTabs = await api.tabs.query({});
+    const tabsByWindow = new Map<number, RawBrowserTab[]>();
+
+    for (const rawTab of allOpenTabs) {
+      if (typeof rawTab.id !== 'number' || !Number.isInteger(rawTab.id)) {
+        continue;
+      }
+      const winKey = typeof rawTab.windowId === 'number' ? rawTab.windowId : -1;
+      const list = tabsByWindow.get(winKey) ?? [];
+      list.push(rawTab);
+      tabsByWindow.set(winKey, list);
+    }
+
+    for (const [winKey, windowTabs] of tabsByWindow.entries()) {
+      const windowTabIdSet = new Set(
+        windowTabs
+          .map((t) => t.id)
           .filter((id): id is number => typeof id === 'number' && Number.isInteger(id)),
       );
 
-      validIdsToClose = uniqueIds.filter((id) => openWindowTabIds.has(id));
-      if (validIdsToClose.length === 0) {
-        return;
+      const validIds = uniqueIds.filter((id) => windowTabIdSet.has(id));
+      if (validIds.length === 0) {
+        continue;
       }
 
-      const remainingCount = allWindowTabs.length - validIdsToClose.length;
+      const remainingCount = windowTabs.length - validIds.length;
       if (remainingCount <= 0 && typeof api.tabs?.create === 'function') {
-        // Protect the browser window from closing, then still close 100% of validIdsToClose
-        await api.tabs.create({ active: true });
-      }
-    }
+        // Create 1 blank safety tab FIRST so closing 100% of island tabs never closes the window
+        const createProps: Record<string, unknown> =
+          winKey >= 0 ? { windowId: winKey, active: true } : { active: true };
+        const safetyTab = await api.tabs.create(createProps);
 
-    try {
-      await api.tabs.remove(validIdsToClose);
-    } catch {
-      // Fallback: if batch removal throws (e.g. race with a manually closed tab), close individually
-      for (const id of validIdsToClose) {
-        try {
-          await api.tabs.remove(id);
-        } catch {
-          // Ignore already-closed tab
+        // Critical on Opera GX / Chrome Tab Groups: detach safety tab if it inherited the island group
+        if (
+          safetyTab &&
+          typeof safetyTab.id === 'number' &&
+          typeof safetyTab.groupId === 'number' &&
+          safetyTab.groupId > UNGROUPED_TAB_GROUP_ID &&
+          typeof api.tabs?.ungroup === 'function'
+        ) {
+          try {
+            await api.tabs.ungroup(safetyTab.id);
+          } catch {
+            // Ignore ungroup errors on browsers that reject ungrouping newly created tabs
+          }
         }
       }
+
+      // Close 100% of validIds for this window (never drop the last tab)
+      await removeTabsWithFallback(removeFn, validIds);
     }
   };
 
@@ -469,6 +568,7 @@ export function createWebExtensionTabsAdapter(): BrowserTabsAdapter {
   return {
     supportsTabGroups,
     getCurrentWindowTabs,
+    getAllOpenTabs,
     getCurrentWindowTabGroups,
     getActiveTab,
     openTab,

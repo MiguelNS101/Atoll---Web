@@ -40,7 +40,7 @@ import { promoteIslandToFolderUseCase } from '../../db/useCases/islandBookmarkBr
 import {
   addTabToIslandUseCase,
   deleteIslandUseCase,
-  parkOpenIslandTabsUseCase,
+  parkIslandUseCase,
   removeTabFromIslandUseCase,
   reorderIslandTabsUseCase,
   restoreIslandUseCase,
@@ -220,12 +220,25 @@ export function IslandCard({
   const handlePark = async () => {
     setBusy(true);
     try {
-      const result = await parkOpenIslandTabsUseCase(atollDb, adapter, island.id);
-      onFeedback(
-        result.closedCount > 0
-          ? `${result.closedCount} ${result.closedCount === 1 ? 'aba estacionada' : 'abas estacionadas'} em "${island.name}".`
-          : `"${island.name}" marcada como estacionada.`,
-      );
+      const result = await parkIslandUseCase(atollDb, adapter, island.id);
+      const closedLabel =
+        result.closedCount === 1
+          ? '1 aba mantida e fechada'
+          : `${result.closedCount} abas mantidas e fechadas`;
+      const removedLabel =
+        result.removedClosedCount === 1
+          ? '1 já fechada removida'
+          : `${result.removedClosedCount} já fechadas removidas`;
+
+      if (result.closedCount > 0 && result.removedClosedCount > 0) {
+        onFeedback(`Ilha estacionada: ${closedLabel} • ${removedLabel}.`);
+      } else if (result.closedCount > 0) {
+        onFeedback(`Ilha estacionada: ${closedLabel}.`);
+      } else if (result.removedClosedCount > 0) {
+        onFeedback(`Ilha estacionada: ${removedLabel}.`);
+      } else {
+        onFeedback(`"${island.name}" marcada como estacionada.`);
+      }
     } finally {
       setBusy(false);
     }
