@@ -147,7 +147,7 @@ export interface BrowserWithOptionalTabGroups {
     create?: (createProperties: Record<string, unknown>) => Promise<RawBrowserTab>;
     update?: (tabId: number, updateProperties: Record<string, unknown>) => Promise<RawBrowserTab>;
     remove?: (tabIds: number | number[]) => Promise<void>;
-    group?: (options: { tabIds: number | number[] }) => Promise<number>;
+    group?: (options: { tabIds: number | number[]; groupId?: number }) => Promise<number>;
     ungroup?: (tabIds: number | number[]) => Promise<void>;
     captureVisibleTab?: (
       windowId?: number,

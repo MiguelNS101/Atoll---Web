@@ -7,10 +7,21 @@ import {
   addTabToBinding,
   findBindingByBrowserGroupId,
   findBindingByBrowserTabId,
+  getIslandBinding,
   isIslandMarkedAsOpening,
   isTabMarkedAsParking,
+  markIslandAsOpening,
+  markTabsAsParking,
   removeTabFromBinding,
+  unmarkIslandAsOpening,
+  unmarkTabsAsParking,
+  type IslandSessionBinding,
 } from './islandSessionStore';
+import {
+  getExtensionBrowserApi,
+  webExtensionTabsAdapter,
+  type BrowserTabsAdapter,
+} from './tabsAdapter';
 
 export const LIVE_ISLANDS_CHANNEL = 'atoll.islands.live';
 
@@ -487,4 +498,182 @@ export async function handleBrowserTabUpdated(
 
     return mutated;
   });
+}
+
+export interface SourceIslandBindingEntry {
+  islandId: string;
+  binding: IslandSessionBinding;
+}
+
+export interface SyncMovedTabsOptions {
+  adapter?: BrowserTabsAdapter;
+  mergedSourceTabIds?: string[];
+  unlockDelayMs?: number;
+}
+
+export interface SyncMovedTabsResult {
+  groupedInBrowser: number;
+  closedInBrowser: number;
+}
+
+/**
+ * Snapshot local session bindings for the provided island IDs right before moving tabs.
+ */
+export async function collectBindingsForIslands(
+  islandIds: string[],
+): Promise<SourceIslandBindingEntry[]> {
+  const uniqueIds = Array.from(new Set(islandIds.filter((id) => id.length > 0)));
+  const entries: SourceIslandBindingEntry[] = [];
+  for (const islandId of uniqueIds) {
+    const binding = await getIslandBinding(islandId);
+    if (binding) {
+      entries.push({ islandId, binding });
+    }
+  }
+  return entries;
+}
+
+/**
+ * Synchronizes real browser tabs after `moveTabsToIslandUseCase`:
+ * - If the target island is Active with an open `browserGroupId`, temporarily locks all
+ *   involved islands in `openingIslandIds`, moves the real browser tabs into that Tab Group
+ *   (when supported), and transfers the `tabMap` entries in `islandSessionStore`.
+ * - If the target island is Parked (no open browser group), detaches the moved tabs from
+ *   the source binding and closes them safely under `markTabsAsParking` so `tabs.onRemoved`
+ *   never deletes them from Atoll.
+ * - Silent no-op outside extension runtimes (Web Preview) or when no local binding exists.
+ */
+export async function syncMovedTabsInBrowser(
+  tabIds: string[],
+  sourceBindings: SourceIslandBindingEntry[],
+  targetIslandId: string,
+  options: SyncMovedTabsOptions = {},
+): Promise<SyncMovedTabsResult> {
+  const tabIdSet = new Set(tabIds);
+  const movedEntries: Array<{
+    sourceIslandId: string;
+    islandTabId: string;
+    browserTabId: number;
+  }> = [];
+
+  for (const { islandId, binding } of sourceBindings) {
+    if (islandId === targetIslandId) continue;
+    for (const [islandTabId, browserTabId] of Object.entries(binding.tabMap)) {
+      if (tabIdSet.has(islandTabId) && Number.isInteger(browserTabId)) {
+        movedEntries.push({ sourceIslandId: islandId, islandTabId, browserTabId });
+      }
+    }
+  }
+
+  if (movedEntries.length === 0) {
+    return { groupedInBrowser: 0, closedInBrowser: 0 };
+  }
+
+  const unlockDelayMs = options.unlockDelayMs ?? 400;
+  const adapter = options.adapter ?? webExtensionTabsAdapter;
+  const mergedSet = new Set(options.mergedSourceTabIds ?? []);
+  const targetBinding = await getIslandBinding(targetIslandId);
+
+  const transferEntries = movedEntries.filter((e) => !mergedSet.has(e.islandTabId));
+  const mergedEntries = movedEntries.filter((e) => mergedSet.has(e.islandTabId));
+
+  let groupedInBrowser = 0;
+  let closedInBrowser = 0;
+
+  if (
+    targetBinding &&
+    targetBinding.browserGroupId !== null &&
+    targetBinding.browserGroupId > -1
+  ) {
+    const involvedIslandIds = Array.from(
+      new Set([...movedEntries.map((e) => e.sourceIslandId), targetIslandId]),
+    );
+
+    for (const id of involvedIslandIds) {
+      await markIslandAsOpening(id);
+    }
+
+    const mergedBrowserTabIds = Array.from(
+      new Set(mergedEntries.map((e) => e.browserTabId)),
+    );
+    if (mergedBrowserTabIds.length > 0) {
+      await markTabsAsParking(mergedBrowserTabIds);
+    }
+
+    try {
+      const api = getExtensionBrowserApi();
+      const transferBrowserTabIds = Array.from(
+        new Set(transferEntries.map((e) => e.browserTabId)),
+      );
+
+      if (transferBrowserTabIds.length > 0 && typeof api?.tabs?.group === 'function') {
+        try {
+          await api.tabs.group({
+            tabIds: transferBrowserTabIds,
+            groupId: targetBinding.browserGroupId,
+          });
+          groupedInBrowser = transferBrowserTabIds.length;
+        } catch {
+          // Browser declined regrouping or tab was already closed
+        }
+      }
+
+      for (const entry of transferEntries) {
+        await removeTabFromBinding(entry.sourceIslandId, entry.browserTabId);
+        await addTabToBinding(targetIslandId, entry.islandTabId, entry.browserTabId);
+      }
+
+      if (mergedBrowserTabIds.length > 0) {
+        for (const entry of mergedEntries) {
+          await removeTabFromBinding(entry.sourceIslandId, entry.browserTabId);
+        }
+        try {
+          await adapter.closeTabsSafely(mergedBrowserTabIds);
+          closedInBrowser = mergedBrowserTabIds.length;
+        } catch {
+          // Ignore close failures outside extension runtime
+        }
+      }
+    } finally {
+      if (unlockDelayMs > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, unlockDelayMs));
+      }
+      for (const id of involvedIslandIds) {
+        await unmarkIslandAsOpening(id);
+      }
+      if (mergedBrowserTabIds.length > 0) {
+        await unmarkTabsAsParking(mergedBrowserTabIds);
+      }
+    }
+
+    notifyIslandsMutated();
+    return { groupedInBrowser, closedInBrowser };
+  }
+
+  // Target island is Parked (no active browser group): detach from source and safely close
+  const allBrowserTabIds = Array.from(
+    new Set(movedEntries.map((e) => e.browserTabId)),
+  );
+
+  for (const entry of movedEntries) {
+    await removeTabFromBinding(entry.sourceIslandId, entry.browserTabId);
+  }
+
+  if (allBrowserTabIds.length > 0) {
+    await markTabsAsParking(allBrowserTabIds);
+    try {
+      await adapter.closeTabsSafely(allBrowserTabIds);
+      closedInBrowser = allBrowserTabIds.length;
+    } catch {
+      // No-op in Web Preview or when browser tabs are already gone
+    } finally {
+      if (unlockDelayMs > 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, unlockDelayMs));
+      }
+      await unmarkTabsAsParking(allBrowserTabIds);
+    }
+  }
+
+  notifyIslandsMutated();
+  return { groupedInBrowser, closedInBrowser };
 }

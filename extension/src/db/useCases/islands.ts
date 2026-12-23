@@ -304,6 +304,376 @@ export async function reorderIslandTabsUseCase(
   });
 }
 
+export async function reorderIslandsUseCase(
+  db: AtollDatabase,
+  orderedIslandIds: string[],
+  nowMs: number = Date.now(),
+): Promise<void> {
+  await db.transaction('rw', db.islands, db.syncOutbox, async () => {
+    const activeIslands = (await db.islands.toArray())
+      .filter((item) => item.deletedAt === null)
+      .sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt - b.createdAt);
+
+    const byId = new Map(activeIslands.map((island) => [island.id, island]));
+    const ordered: Island[] = [];
+    const seen = new Set<string>();
+
+    for (const id of orderedIslandIds) {
+      const island = byId.get(id);
+      if (island && !seen.has(id)) {
+        seen.add(id);
+        ordered.push(island);
+      }
+    }
+
+    for (const island of activeIslands) {
+      if (!seen.has(island.id)) {
+        seen.add(island.id);
+        ordered.push(island);
+      }
+    }
+
+    for (let index = 0; index < ordered.length; index += 1) {
+      const island = ordered[index];
+      if (island.sortOrder !== index) {
+        const updated: Island = {
+          ...island,
+          sortOrder: index,
+          updatedAt: nowMs,
+        };
+        await db.islands.put(updated);
+        await db.syncOutbox.put({
+          entityType: 'island',
+          entityId: island.id,
+          operation: 'upsert',
+          updatedAt: nowMs,
+        });
+      }
+    }
+  });
+}
+
+export const reorderIslands = reorderIslandsUseCase;
+
+export interface MoveTabsToIslandResult {
+  movedCount: number;
+  mergedCount: number;
+  affectedSourceIslandIds: string[];
+  movedTabIds: string[];
+  mergedSourceTabIds: string[];
+}
+
+/**
+ * Moves one or more active tabs to `targetIslandId` inside a single Dexie transaction,
+ * enforcing `(island_id, canonical_url)` uniqueness parity with Android Room:
+ * - If `targetIslandId` already has an active tab with the same `canonicalUrl`,
+ *   soft-deletes the source tab and updates the existing target tab.
+ * - Recomputes sequential `sortOrder` (`0..N-1`) on target and all affected source islands.
+ * - Enqueues every mutated record in `syncOutbox`.
+ */
+export async function moveTabsToIslandUseCase(
+  db: AtollDatabase,
+  tabIds: string[],
+  targetIslandId: string,
+  targetIndex?: number,
+  nowMs: number = Date.now(),
+): Promise<MoveTabsToIslandResult> {
+  const uniqueRequestedIds = Array.from(new Set(tabIds.filter((id) => typeof id === 'string' && id.length > 0)));
+  if (uniqueRequestedIds.length === 0) {
+    return {
+      movedCount: 0,
+      mergedCount: 0,
+      affectedSourceIslandIds: [],
+      movedTabIds: [],
+      mergedSourceTabIds: [],
+    };
+  }
+
+  let movedCount = 0;
+  let mergedCount = 0;
+  const affectedSourceSet = new Set<string>();
+  const movedTabIds: string[] = [];
+  const mergedSourceTabIds: string[] = [];
+
+  await db.transaction('rw', db.islands, db.islandTabs, db.syncOutbox, async () => {
+    const targetIsland = await db.islands.get(targetIslandId);
+    if (!targetIsland || targetIsland.deletedAt !== null) {
+      throw new Error(`Island not found: ${targetIslandId}`);
+    }
+
+    const loadedTabs = await db.islandTabs.bulkGet(uniqueRequestedIds);
+    const sourceTabs: IslandTab[] = [];
+    for (const tab of loadedTabs) {
+      if (tab && tab.deletedAt === null) {
+        sourceTabs.push(tab);
+      }
+    }
+
+    if (sourceTabs.length === 0) {
+      return;
+    }
+
+    const currentTargetTabs = (
+      await db.islandTabs.where('islandId').equals(targetIslandId).toArray()
+    )
+      .filter((item) => item.deletedAt === null)
+      .sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt - b.createdAt);
+
+    const sameIslandMovedIdSet = new Set(
+      sourceTabs.filter((t) => t.islandId === targetIslandId).map((t) => t.id),
+    );
+
+    const remainingTargetTabs: IslandTab[] = currentTargetTabs.filter(
+      (t) => !sameIslandMovedIdSet.has(t.id),
+    );
+
+    const targetByCanonical = new Map<string, IslandTab>();
+    for (const tab of remainingTargetTabs) {
+      targetByCanonical.set(tab.canonicalUrl, tab);
+    }
+
+    const insertedTabs: IslandTab[] = [];
+    const dirtyTabIds = new Set<string>();
+
+    for (const sourceTab of sourceTabs) {
+      if (sourceTab.islandId === targetIslandId) {
+        insertedTabs.push(sourceTab);
+        targetByCanonical.set(sourceTab.canonicalUrl, sourceTab);
+        continue;
+      }
+
+      affectedSourceSet.add(sourceTab.islandId);
+      const duplicateInTarget = targetByCanonical.get(sourceTab.canonicalUrl);
+
+      if (duplicateInTarget && duplicateInTarget.id !== sourceTab.id) {
+        // Soft-delete source tab to preserve Android Room partial unique index (island_id, canonical_url)
+        const deletedSource: IslandTab = {
+          ...sourceTab,
+          deletedAt: nowMs,
+          updatedAt: nowMs,
+        };
+        await db.islandTabs.put(deletedSource);
+        await db.syncOutbox.put({
+          entityType: 'island_tab',
+          entityId: deletedSource.id,
+          operation: 'delete',
+          updatedAt: nowMs,
+        });
+
+        const mergedTarget: IslandTab = {
+          ...duplicateInTarget,
+          title:
+            duplicateInTarget.title.trim().length > 0
+              ? duplicateInTarget.title
+              : sourceTab.title,
+          faviconUrl: duplicateInTarget.faviconUrl ?? sourceTab.faviconUrl,
+          isPinned: duplicateInTarget.isPinned || sourceTab.isPinned,
+          updatedAt: nowMs,
+        };
+        targetByCanonical.set(mergedTarget.canonicalUrl, mergedTarget);
+        const remIdx = remainingTargetTabs.findIndex((t) => t.id === mergedTarget.id);
+        if (remIdx !== -1) {
+          remainingTargetTabs[remIdx] = mergedTarget;
+        } else {
+          const insIdx = insertedTabs.findIndex((t) => t.id === mergedTarget.id);
+          if (insIdx !== -1) {
+            insertedTabs[insIdx] = mergedTarget;
+          }
+        }
+        dirtyTabIds.add(mergedTarget.id);
+
+        mergedCount += 1;
+        mergedSourceTabIds.push(sourceTab.id);
+      } else {
+        const movedTab: IslandTab = {
+          ...sourceTab,
+          islandId: targetIslandId,
+          updatedAt: nowMs,
+        };
+        targetByCanonical.set(movedTab.canonicalUrl, movedTab);
+        insertedTabs.push(movedTab);
+        dirtyTabIds.add(movedTab.id);
+
+        movedCount += 1;
+        movedTabIds.push(movedTab.id);
+      }
+    }
+
+    const insertAt =
+      targetIndex === undefined
+        ? remainingTargetTabs.length
+        : Math.max(0, Math.min(targetIndex, remainingTargetTabs.length));
+
+    const finalTargetTabs = [
+      ...remainingTargetTabs.slice(0, insertAt),
+      ...insertedTabs,
+      ...remainingTargetTabs.slice(insertAt),
+    ];
+
+    for (let index = 0; index < finalTargetTabs.length; index += 1) {
+      const tab = finalTargetTabs[index];
+      const mustWrite = dirtyTabIds.has(tab.id) || tab.sortOrder !== index;
+      if (mustWrite) {
+        const updated: IslandTab = {
+          ...tab,
+          sortOrder: index,
+          updatedAt: nowMs,
+        };
+        await db.islandTabs.put(updated);
+        await db.syncOutbox.put({
+          entityType: 'island_tab',
+          entityId: updated.id,
+          operation: 'upsert',
+          updatedAt: nowMs,
+        });
+      }
+    }
+
+    // Compact sortOrder sequentially in every affected source island
+    for (const sourceIslandId of affectedSourceSet) {
+      const sourceRemaining = (
+        await db.islandTabs.where('islandId').equals(sourceIslandId).toArray()
+      )
+        .filter((item) => item.deletedAt === null)
+        .sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt - b.createdAt);
+
+      for (let index = 0; index < sourceRemaining.length; index += 1) {
+        const tab = sourceRemaining[index];
+        if (tab.sortOrder !== index) {
+          const updated: IslandTab = {
+            ...tab,
+            sortOrder: index,
+            updatedAt: nowMs,
+          };
+          await db.islandTabs.put(updated);
+          await db.syncOutbox.put({
+            entityType: 'island_tab',
+            entityId: updated.id,
+            operation: 'upsert',
+            updatedAt: nowMs,
+          });
+        }
+      }
+    }
+  });
+
+  return {
+    movedCount,
+    mergedCount,
+    affectedSourceIslandIds: Array.from(affectedSourceSet),
+    movedTabIds,
+    mergedSourceTabIds,
+  };
+}
+
+export const moveTabsToIsland = moveTabsToIslandUseCase;
+
+export interface CreateIslandFromTabsResult extends MoveTabsToIslandResult {
+  island: Island;
+}
+
+/**
+ * Creates a new island (parked by default) and moves the selected tabs into it,
+ * preserving their relative order and recording all mutations in `syncOutbox`.
+ */
+export async function createIslandFromTabsUseCase(
+  db: AtollDatabase,
+  name: string,
+  colorToken: Island['colorToken'],
+  tabIds: string[],
+  nowMs: number = Date.now(),
+): Promise<CreateIslandFromTabsResult> {
+  const island = await createIslandUseCase(
+    db,
+    {
+      name,
+      colorToken,
+      status: 'parked',
+    },
+    nowMs,
+  );
+
+  const moveResult = await moveTabsToIslandUseCase(db, tabIds, island.id, 0, nowMs);
+
+  return {
+    island,
+    ...moveResult,
+  };
+}
+
+export const createIslandFromTabs = createIslandFromTabsUseCase;
+
+export interface RemoveTabsBatchResult {
+  removedCount: number;
+  affectedIslandIds: string[];
+}
+
+export async function removeTabsBatchUseCase(
+  db: AtollDatabase,
+  tabIds: string[],
+  nowMs: number = Date.now(),
+): Promise<RemoveTabsBatchResult> {
+  const uniqueIds = Array.from(new Set(tabIds.filter((id) => typeof id === 'string' && id.length > 0)));
+  if (uniqueIds.length === 0) {
+    return { removedCount: 0, affectedIslandIds: [] };
+  }
+
+  let removedCount = 0;
+  const affectedIslandSet = new Set<string>();
+
+  await db.transaction('rw', db.islandTabs, db.syncOutbox, async () => {
+    const loaded = await db.islandTabs.bulkGet(uniqueIds);
+    for (const tab of loaded) {
+      if (!tab || tab.deletedAt !== null) continue;
+      affectedIslandSet.add(tab.islandId);
+      await db.islandTabs.put({
+        ...tab,
+        deletedAt: nowMs,
+        updatedAt: nowMs,
+      });
+      await db.syncOutbox.put({
+        entityType: 'island_tab',
+        entityId: tab.id,
+        operation: 'delete',
+        updatedAt: nowMs,
+      });
+      removedCount += 1;
+    }
+
+    for (const islandId of affectedIslandSet) {
+      const remaining = (
+        await db.islandTabs.where('islandId').equals(islandId).toArray()
+      )
+        .filter((item) => item.deletedAt === null)
+        .sort((a, b) => a.sortOrder - b.sortOrder || a.createdAt - b.createdAt);
+
+      for (let index = 0; index < remaining.length; index += 1) {
+        const tab = remaining[index];
+        if (tab.sortOrder !== index) {
+          await db.islandTabs.put({
+            ...tab,
+            sortOrder: index,
+            updatedAt: nowMs,
+          });
+          await db.syncOutbox.put({
+            entityType: 'island_tab',
+            entityId: tab.id,
+            operation: 'upsert',
+            updatedAt: nowMs,
+          });
+        }
+      }
+    }
+  });
+
+  return {
+    removedCount,
+    affectedIslandIds: Array.from(affectedIslandSet),
+  };
+}
+
+export const removeTabsBatch = removeTabsBatchUseCase;
+
 export async function captureAndParkTabsUseCase(
   db: AtollDatabase,
   adapter: BrowserTabsAdapter,

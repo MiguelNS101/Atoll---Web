@@ -17,7 +17,14 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState, type DragEvent } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent,
+  type MouseEvent,
+} from 'react';
 import { downloadTextFile } from '../../browser/fileIo';
 import {
   webExtensionTabsAdapter,
@@ -49,6 +56,15 @@ import {
 import type { IslandWithTabs } from '../../hooks/useIslands';
 import { useTabThumbnailUrl } from '../../hooks/useTabThumbnailUrl';
 import { ISLAND_COLOR_TOKENS } from './CaptureTabsModal';
+import {
+  MIME_ATOLL_ISLAND,
+  MIME_ATOLL_TABS,
+  readIslandDragData,
+  readTabsDragData,
+  writeIslandDragData,
+  writeTabsDragData,
+  type ActiveDragState,
+} from './islandsDnd';
 
 interface IslandCardProps {
   island: IslandWithTabs;
@@ -56,6 +72,35 @@ interface IslandCardProps {
   viewMode?: IslandsViewMode;
   highlighted?: boolean;
   adapter?: BrowserTabsAdapter;
+  activeDrag?: ActiveDragState;
+  selectedTabIds?: Set<string>;
+  selectionMode?: boolean;
+  islandDropPosition?: 'before' | 'after' | null;
+  onStartIslandDrag?: (islandId: string) => void;
+  onIslandDragOver?: (islandId: string, position: 'before' | 'after') => void;
+  onIslandDragLeave?: (islandId: string) => void;
+  onDropIsland?: (
+    draggedIslandId: string,
+    targetIslandId: string,
+    position: 'before' | 'after',
+  ) => void;
+  onStartTabDrag?: (
+    tabId: string,
+    sourceIslandId: string,
+  ) => { tabIds: string[]; sourceIslandIds: string[] };
+  onDropTabs?: (
+    tabIds: string[],
+    targetIslandId: string,
+    targetIndex?: number,
+  ) => Promise<void> | void;
+  onDragEndAny?: () => void;
+  onTabSelectClick?: (
+    event: MouseEvent<HTMLElement>,
+    islandId: string,
+    orderedTabIds: string[],
+    tabId: string,
+  ) => boolean;
+  onToggleTabCheckbox?: (islandId: string, tabId: string) => void;
   onFeedback: (message: string) => void;
 }
 
@@ -63,6 +108,8 @@ interface DragOverTarget {
   tabId: string;
   position: 'before' | 'after';
 }
+
+const AUTO_EXPAND_HOVER_MS = 500;
 
 function TabItemFavicon({ url, pageUrl }: { url: string | null; pageUrl: string }) {
   const candidates = useMemo(() => {
@@ -175,8 +222,24 @@ export function IslandCard({
   viewMode = 'list',
   highlighted = false,
   adapter = webExtensionTabsAdapter,
+  activeDrag = null,
+  selectedTabIds,
+  selectionMode = false,
+  islandDropPosition = null,
+  onStartIslandDrag,
+  onIslandDragOver,
+  onIslandDragLeave,
+  onDropIsland,
+  onStartTabDrag,
+  onDropTabs,
+  onDragEndAny,
+  onTabSelectClick,
+  onToggleTabCheckbox,
   onFeedback,
 }: IslandCardProps) {
+  const cardRef = useRef<HTMLElement | null>(null);
+  const autoExpandTimerRef = useRef<number | null>(null);
+
   const [expanded, setExpanded] = useState<boolean>(island.status === 'active' || highlighted);
   const [editing, setEditing] = useState<boolean>(false);
   const [editName, setEditName] = useState<string>(island.name);
@@ -191,14 +254,37 @@ export function IslandCard({
   const [confirmDelete, setConfirmDelete] = useState<boolean>(false);
   const [busy, setBusy] = useState<boolean>(false);
 
-  const [draggedTabId, setDraggedTabId] = useState<string | null>(null);
   const [dragOverTarget, setDragOverTarget] = useState<DragOverTarget | null>(null);
+  const [cardTabDropHover, setCardTabDropHover] = useState<boolean>(false);
+
+  const orderedTabIds = useMemo(() => island.tabs.map((t) => t.id), [island.tabs]);
+
+  const clearAutoExpandTimer = () => {
+    if (autoExpandTimerRef.current !== null) {
+      window.clearTimeout(autoExpandTimerRef.current);
+      autoExpandTimerRef.current = null;
+    }
+  };
 
   useEffect(() => {
     if (highlighted) {
       setExpanded(true);
     }
   }, [highlighted]);
+
+  useEffect(() => {
+    if (!activeDrag) {
+      setDragOverTarget(null);
+      setCardTabDropHover(false);
+      clearAutoExpandTimer();
+    }
+  }, [activeDrag]);
+
+  useEffect(() => {
+    return () => {
+      clearAutoExpandTimer();
+    };
+  }, []);
 
   const handleRestore = async () => {
     setBusy(true);
@@ -352,12 +438,114 @@ export function IslandCard({
     }
   };
 
-  // Native HTML5 Drag-and-Drop handlers scoped strictly to tabs within this island
-  const handleTabDragStart = (event: DragEvent<HTMLElement>, tabId: string) => {
-    setDraggedTabId(tabId);
+  const handleTabClick = (event: MouseEvent<HTMLElement>, tab: IslandTab) => {
+    if (onTabSelectClick && onTabSelectClick(event, island.id, orderedTabIds, tab.id)) {
+      return;
+    }
+    void handleOpenSingleTab(tab);
+  };
+
+  // --- Dedicated Island Reorder Handle Drag ---
+  const handleIslandHandleDragStart = (event: DragEvent<HTMLElement>) => {
+    event.stopPropagation();
+    writeIslandDragData(event.dataTransfer, island.id);
+    if (cardRef.current && typeof event.dataTransfer.setDragImage === 'function') {
+      event.dataTransfer.setDragImage(cardRef.current, 24, 24);
+    }
+    onStartIslandDrag?.(island.id);
+  };
+
+  const handleIslandHandleDragEnd = () => {
+    onDragEndAny?.();
+  };
+
+  // --- Card-level Drag Over / Leave / Drop (for both Island Reorder & Cross-Island Tab Drops) ---
+  const handleCardDragOver = (event: DragEvent<HTMLElement>) => {
+    const types = Array.from(event.dataTransfer.types);
+    const isIslandDrag =
+      activeDrag?.kind === 'island' || types.includes(MIME_ATOLL_ISLAND);
+    const isTabsDrag =
+      activeDrag?.kind === 'tabs' || types.includes(MIME_ATOLL_TABS);
+
+    if (isIslandDrag) {
+      if (activeDrag?.kind === 'island' && activeDrag.islandId === island.id) {
+        return;
+      }
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'move';
+      const rect = event.currentTarget.getBoundingClientRect();
+      const position: 'before' | 'after' =
+        event.clientY > rect.top + rect.height / 2 ? 'after' : 'before';
+      onIslandDragOver?.(island.id, position);
+      return;
+    }
+
+    if (isTabsDrag) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'move';
+      if (!cardTabDropHover) {
+        setCardTabDropHover(true);
+      }
+      if (!expanded && autoExpandTimerRef.current === null) {
+        autoExpandTimerRef.current = window.setTimeout(() => {
+          autoExpandTimerRef.current = null;
+          setExpanded(true);
+        }, AUTO_EXPAND_HOVER_MS);
+      }
+    }
+  };
+
+  const handleCardDragLeave = (event: DragEvent<HTMLElement>) => {
+    const related = event.relatedTarget as Node | null;
+    if (related && event.currentTarget.contains(related)) {
+      return;
+    }
+    setCardTabDropHover(false);
     setDragOverTarget(null);
-    event.dataTransfer.effectAllowed = 'move';
-    event.dataTransfer.setData('text/plain', tabId);
+    clearAutoExpandTimer();
+    onIslandDragLeave?.(island.id);
+  };
+
+  const handleCardDrop = async (event: DragEvent<HTMLElement>) => {
+    event.preventDefault();
+    clearAutoExpandTimer();
+    setCardTabDropHover(false);
+    setDragOverTarget(null);
+
+    const islandPayload = readIslandDragData(event.dataTransfer);
+    const draggedIslandId =
+      islandPayload?.islandId ??
+      (activeDrag?.kind === 'island' ? activeDrag.islandId : null);
+
+    if (draggedIslandId && draggedIslandId !== island.id) {
+      const rect = event.currentTarget.getBoundingClientRect();
+      const position: 'before' | 'after' =
+        islandDropPosition ??
+        (event.clientY > rect.top + rect.height / 2 ? 'after' : 'before');
+      onDropIsland?.(draggedIslandId, island.id, position);
+      onDragEndAny?.();
+      return;
+    }
+
+    const tabsPayload = readTabsDragData(event.dataTransfer);
+    const draggedTabIds =
+      tabsPayload?.tabIds ?? (activeDrag?.kind === 'tabs' ? activeDrag.tabIds : []);
+
+    if (draggedTabIds.length > 0) {
+      await onDropTabs?.(draggedTabIds, island.id);
+      onDragEndAny?.();
+    }
+  };
+
+  // --- Tab-level Native HTML5 Drag-and-Drop (Same-Island & Cross-Island) ---
+  const handleTabDragStart = (event: DragEvent<HTMLElement>, tabId: string) => {
+    event.stopPropagation();
+    const payload = onStartTabDrag
+      ? onStartTabDrag(tabId, island.id)
+      : { tabIds: [tabId], sourceIslandIds: [island.id] };
+
+    setDragOverTarget(null);
+    writeTabsDragData(event.dataTransfer, payload.tabIds, payload.sourceIslandIds);
   };
 
   const handleTabDragOver = (
@@ -365,11 +553,23 @@ export function IslandCard({
     targetTabId: string,
     axis: 'vertical' | 'horizontal',
   ) => {
-    if (!draggedTabId || draggedTabId === targetTabId) {
+    const types = Array.from(event.dataTransfer.types);
+    const isTabsDrag =
+      activeDrag?.kind === 'tabs' || types.includes(MIME_ATOLL_TABS);
+
+    if (!isTabsDrag) {
       return;
     }
+    if (activeDrag?.kind === 'tabs' && activeDrag.tabIds.includes(targetTabId)) {
+      return;
+    }
+
     event.preventDefault();
+    event.stopPropagation();
     event.dataTransfer.dropEffect = 'move';
+    if (!cardTabDropHover) {
+      setCardTabDropHover(true);
+    }
 
     const rect = event.currentTarget.getBoundingClientRect();
     const isAfter =
@@ -399,83 +599,138 @@ export function IslandCard({
   const handleTabDrop = async (
     event: DragEvent<HTMLElement>,
     targetTabId: string,
+    targetIndex: number,
   ) => {
     event.preventDefault();
-    const sourceId = draggedTabId || event.dataTransfer.getData('text/plain');
+    event.stopPropagation();
+    clearAutoExpandTimer();
+
     const dropPosition =
       dragOverTarget?.tabId === targetTabId ? dragOverTarget.position : 'before';
-
-    setDraggedTabId(null);
     setDragOverTarget(null);
+    setCardTabDropHover(false);
 
-    if (!sourceId || sourceId === targetTabId) {
+    const tabsPayload = readTabsDragData(event.dataTransfer);
+    const draggedIds =
+      tabsPayload?.tabIds ??
+      (activeDrag?.kind === 'tabs' ? activeDrag.tabIds : []);
+
+    if (draggedIds.length === 0) {
+      onDragEndAny?.();
       return;
     }
 
-    const currentIds = island.tabs.map((t) => t.id);
-    const fromIndex = currentIds.indexOf(sourceId);
-    if (fromIndex === -1 || !currentIds.includes(targetTabId)) {
+    if (draggedIds.length === 1 && draggedIds[0] === targetTabId) {
+      onDragEndAny?.();
       return;
     }
 
-    const nextIds = currentIds.filter((id) => id !== sourceId);
-    const targetIdxInFiltered = nextIds.indexOf(targetTabId);
-    const insertIdx =
-      dropPosition === 'after' ? targetIdxInFiltered + 1 : targetIdxInFiltered;
-    nextIds.splice(insertIdx, 0, sourceId);
+    const insertIndex = dropPosition === 'after' ? targetIndex + 1 : targetIndex;
 
-    const unchanged = nextIds.every((id, idx) => id === currentIds[idx]);
-    if (!unchanged) {
-      await reorderIslandTabsUseCase(atollDb, island.id, nextIds);
+    if (onDropTabs) {
+      await onDropTabs(draggedIds, island.id, insertIndex);
+    } else if (draggedIds.length === 1) {
+      const sourceId = draggedIds[0];
+      const nextIds = orderedTabIds.filter((id) => id !== sourceId);
+      const targetIdxInFiltered = nextIds.indexOf(targetTabId);
+      if (targetIdxInFiltered !== -1) {
+        const idx =
+          dropPosition === 'after' ? targetIdxInFiltered + 1 : targetIdxInFiltered;
+        nextIds.splice(idx, 0, sourceId);
+        await reorderIslandTabsUseCase(atollDb, island.id, nextIds);
+      }
     }
+
+    onDragEndAny?.();
   };
 
   const handleTabDragEnd = () => {
-    setDraggedTabId(null);
     setDragOverTarget(null);
+    setCardTabDropHover(false);
+    clearAutoExpandTimer();
+    onDragEndAny?.();
   };
+
+  const isDraggingThisIsland =
+    activeDrag?.kind === 'island' && activeDrag.islandId === island.id;
+  const isCrossIslandTabDropHover =
+    cardTabDropHover &&
+    activeDrag?.kind === 'tabs' &&
+    !activeDrag.sourceIslandIds.every((id) => id === island.id);
 
   const tabCountLabel = `${island.tabs.length} ${island.tabs.length === 1 ? 'aba' : 'abas'}`;
   const statusLabel = island.status === 'active' ? 'Ativa' : 'Estacionada';
 
   return (
     <article
-      className={`atoll-card rounded-card border bg-surface p-card transition-colors ${
-        highlighted ? 'border-border-focus' : 'border-border'
-      }`}
+      ref={cardRef}
+      onDragOver={handleCardDragOver}
+      onDragLeave={handleCardDragLeave}
+      onDrop={(e) => void handleCardDrop(e)}
+      className={`atoll-card relative rounded-card border bg-surface p-card transition-all ${
+        isCrossIslandTabDropHover
+          ? 'border-border-focus ring-2 ring-primary'
+          : highlighted
+            ? 'border-border-focus'
+            : 'border-border'
+      } ${isDraggingThisIsland ? 'opacity-45' : ''}`}
     >
+      {/* Island Reorder Insertion Indicator */}
+      {islandDropPosition ? (
+        <span
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-x-2 z-20 h-1 rounded-chip bg-primary ${
+            islandDropPosition === 'before' ? '-top-1.5' : '-bottom-1.5'
+          }`}
+        />
+      ) : null}
+
       {/* Header Row */}
       <div className="flex items-start justify-between gap-2">
-        <button
-          type="button"
-          onClick={() => setExpanded((prev) => !prev)}
-          aria-expanded={expanded}
-          className="flex min-w-0 flex-1 items-start gap-2 rounded-btn text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
-        >
+        <div className="flex min-w-0 flex-1 items-start gap-1">
+          {/* Dedicated Island Drag Handle */}
           <span
-            aria-hidden="true"
-            className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-chip"
-            style={{ backgroundColor: `var(--atoll-island-${island.colorToken})` }}
-          />
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5">
-              {expanded ? (
-                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-text-muted" aria-hidden="true" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-text-muted" aria-hidden="true" />
-              )}
-              <h3 className="atoll-heading truncate text-sm text-text-primary">
-                {island.name}
-              </h3>
-              {island.isPinned ? (
-                <Pin className="h-3 w-3 shrink-0 text-primary" aria-label="Ilha fixada" />
-              ) : null}
+            draggable
+            onDragStart={handleIslandHandleDragStart}
+            onDragEnd={handleIslandHandleDragEnd}
+            title="Arraste para reordenar esta ilha"
+            aria-label={`Arrastar ilha ${island.name}`}
+            className="mt-0.5 inline-flex h-6 w-5 shrink-0 cursor-grab items-center justify-center rounded-btn text-text-muted transition-colors hover:bg-surface-elevated hover:text-text-primary active:cursor-grabbing"
+          >
+            <GripVertical className="h-3.5 w-3.5" aria-hidden="true" />
+          </span>
+
+          <button
+            type="button"
+            onClick={() => setExpanded((prev) => !prev)}
+            aria-expanded={expanded}
+            className="flex min-w-0 flex-1 items-start gap-2 rounded-btn text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus"
+          >
+            <span
+              aria-hidden="true"
+              className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-chip"
+              style={{ backgroundColor: `var(--atoll-island-${island.colorToken})` }}
+            />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5">
+                {expanded ? (
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-text-muted" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 text-text-muted" aria-hidden="true" />
+                )}
+                <h3 className="atoll-heading truncate text-sm text-text-primary">
+                  {island.name}
+                </h3>
+                {island.isPinned ? (
+                  <Pin className="h-3 w-3 shrink-0 text-primary" aria-label="Ilha fixada" />
+                ) : null}
+              </div>
+              <p className="mt-0.5 text-xs tabular-nums text-text-muted">
+                {tabCountLabel} · <span className="atoll-label">{statusLabel}</span>
+              </p>
             </div>
-            <p className="mt-0.5 text-xs tabular-nums text-text-muted">
-              {tabCountLabel} · <span className="atoll-label">{statusLabel}</span>
-            </p>
-          </div>
-        </button>
+          </button>
+        </div>
 
         {/* Primary Header Actions */}
         <div className="flex shrink-0 items-center gap-1">
@@ -504,6 +759,13 @@ export function IslandCard({
           ) : null}
         </div>
       </div>
+
+      {/* Subtle Cross-Island Drop Caption */}
+      {isCrossIslandTabDropHover ? (
+        <div className="mt-2 rounded-btn border border-border-focus bg-surface-elevated px-2.5 py-1.5 text-center text-[11px] font-medium text-primary">
+          Soltar aqui para mover para {island.name}
+        </div>
+      ) : null}
 
       {/* Compact Secondary Utility Bar */}
       <div className="mt-2 flex items-center justify-between gap-2 border-t border-border pt-2">
@@ -720,7 +982,7 @@ export function IslandCard({
         </div>
       ) : null}
 
-      {/* Expanded Tabs Area (List Mode or Grid Mode with Native DnD) */}
+      {/* Expanded Tabs Area (List Mode or Grid Mode with Unified Native DnD & Multi-Select) */}
       {expanded ? (
         <div className="mt-2.5 flex flex-col gap-1.5 border-t border-border pt-2.5">
           <button
@@ -739,8 +1001,11 @@ export function IslandCard({
           ) : viewMode === 'grid' ? (
             <div className="grid grid-cols-2 gap-2">
               {island.tabs.map((tab, index) => {
-                const isDragging = draggedTabId === tab.id;
+                const isSelected = selectedTabIds?.has(tab.id) ?? false;
+                const isDragging =
+                  activeDrag?.kind === 'tabs' && activeDrag.tabIds.includes(tab.id);
                 const isDropTarget = dragOverTarget?.tabId === tab.id;
+                const showCheckbox = selectionMode || isSelected;
 
                 return (
                   <div
@@ -749,12 +1014,14 @@ export function IslandCard({
                     onDragStart={(e) => handleTabDragStart(e, tab.id)}
                     onDragOver={(e) => handleTabDragOver(e, tab.id, 'horizontal')}
                     onDragLeave={(e) => handleTabDragLeave(e, tab.id)}
-                    onDrop={(e) => void handleTabDrop(e, tab.id)}
+                    onDrop={(e) => void handleTabDrop(e, tab.id, index)}
                     onDragEnd={handleTabDragEnd}
-                    className={`group relative flex cursor-grab flex-col overflow-hidden rounded-card border bg-surface-elevated transition-all active:cursor-grabbing ${
-                      isDropTarget
-                        ? 'border-border-focus ring-2 ring-border-focus'
-                        : 'border-border hover:border-border-focus'
+                    className={`group relative flex cursor-grab flex-col overflow-hidden rounded-card border transition-all active:cursor-grabbing ${
+                      isSelected
+                        ? 'border-border-focus bg-surface-elevated ring-2 ring-primary'
+                        : isDropTarget
+                          ? 'border-border-focus bg-surface-elevated ring-2 ring-border-focus'
+                          : 'border-border bg-surface-elevated hover:border-border-focus'
                     } ${isDragging ? 'opacity-45' : ''}`}
                   >
                     {isDropTarget ? (
@@ -770,8 +1037,12 @@ export function IslandCard({
                     <div className="relative aspect-[16/10] w-full overflow-hidden border-b border-border bg-bg">
                       <button
                         type="button"
-                        onClick={() => void handleOpenSingleTab(tab)}
-                        aria-label={`Abrir ${tab.title}`}
+                        onClick={(e) => handleTabClick(e, tab)}
+                        aria-label={
+                          selectionMode
+                            ? `Selecionar ${tab.title}`
+                            : `Abrir ${tab.title}`
+                        }
                         className="block h-full w-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-border-focus"
                       >
                         <TabGridPreview
@@ -779,6 +1050,27 @@ export function IslandCard({
                           islandColorToken={island.colorToken}
                         />
                       </button>
+
+                      {/* Selection Checkbox in Grid Mode */}
+                      {showCheckbox ? (
+                        <button
+                          type="button"
+                          role="checkbox"
+                          aria-checked={isSelected}
+                          aria-label={`Selecionar ${tab.title}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleTabCheckbox?.(island.id, tab.id);
+                          }}
+                          className={`absolute left-1.5 top-1.5 z-10 inline-flex h-5 w-5 items-center justify-center rounded-chip border transition-colors ${
+                            isSelected
+                              ? 'border-primary bg-primary text-on-primary'
+                              : 'border-border bg-surface/95 text-transparent hover:border-border-focus'
+                          }`}
+                        >
+                          <Check className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                      ) : null}
 
                       {/* Discreet Hover / Focus Quick Actions */}
                       <div className="absolute right-1 top-1 flex items-center gap-0.5 rounded-btn border border-border bg-surface/95 p-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
@@ -852,7 +1144,7 @@ export function IslandCard({
                     {/* Mini-Card Footer */}
                     <button
                       type="button"
-                      onClick={() => void handleOpenSingleTab(tab)}
+                      onClick={(e) => handleTabClick(e, tab)}
                       className="flex flex-1 flex-col justify-between gap-1 p-2 text-left focus-visible:outline-none"
                     >
                       <p className="line-clamp-2 text-xs leading-snug text-text-primary">
@@ -869,8 +1161,11 @@ export function IslandCard({
           ) : (
             <ul className="flex flex-col gap-1">
               {island.tabs.map((tab, index) => {
-                const isDragging = draggedTabId === tab.id;
+                const isSelected = selectedTabIds?.has(tab.id) ?? false;
+                const isDragging =
+                  activeDrag?.kind === 'tabs' && activeDrag.tabIds.includes(tab.id);
                 const isDropTarget = dragOverTarget?.tabId === tab.id;
+                const showCheckbox = selectionMode || isSelected;
 
                 return (
                   <li
@@ -879,12 +1174,14 @@ export function IslandCard({
                     onDragStart={(e) => handleTabDragStart(e, tab.id)}
                     onDragOver={(e) => handleTabDragOver(e, tab.id, 'vertical')}
                     onDragLeave={(e) => handleTabDragLeave(e, tab.id)}
-                    onDrop={(e) => void handleTabDrop(e, tab.id)}
+                    onDrop={(e) => void handleTabDrop(e, tab.id, index)}
                     onDragEnd={handleTabDragEnd}
-                    className={`group relative flex items-center gap-1.5 rounded-btn border bg-bg px-1.5 py-1.5 transition-colors ${
-                      isDropTarget
-                        ? 'border-border-focus bg-surface-elevated'
-                        : 'border-border hover:border-border-focus'
+                    className={`group relative flex items-center gap-1.5 rounded-btn border px-1.5 py-1.5 transition-all ${
+                      isSelected
+                        ? 'border-border-focus bg-surface-elevated ring-2 ring-primary'
+                        : isDropTarget
+                          ? 'border-border-focus bg-surface-elevated'
+                          : 'border-border bg-bg hover:border-border-focus'
                     } ${isDragging ? 'opacity-45' : ''}`}
                   >
                     {isDropTarget ? (
@@ -897,16 +1194,36 @@ export function IslandCard({
                     ) : null}
 
                     <span
-                      title="Arraste para reordenar"
+                      title="Arraste para reordenar ou mover para outra ilha"
                       aria-hidden="true"
                       className="inline-flex h-5 w-4 shrink-0 cursor-grab items-center justify-center text-text-muted hover:text-text-primary active:cursor-grabbing"
                     >
                       <GripVertical className="h-3.5 w-3.5" />
                     </span>
 
+                    {showCheckbox ? (
+                      <button
+                        type="button"
+                        role="checkbox"
+                        aria-checked={isSelected}
+                        aria-label={`Selecionar ${tab.title}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleTabCheckbox?.(island.id, tab.id);
+                        }}
+                        className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-chip border transition-colors ${
+                          isSelected
+                            ? 'border-primary bg-primary text-on-primary'
+                            : 'border-border bg-surface text-transparent hover:border-border-focus'
+                        }`}
+                      >
+                        <Check className="h-2.5 w-2.5" aria-hidden="true" />
+                      </button>
+                    ) : null}
+
                     <button
                       type="button"
-                      onClick={() => void handleOpenSingleTab(tab)}
+                      onClick={(e) => handleTabClick(e, tab)}
                       className="flex min-w-0 flex-1 items-center gap-2 text-left focus-visible:outline-none"
                     >
                       <TabItemFavicon url={tab.faviconUrl} pageUrl={tab.url} />

@@ -1,14 +1,30 @@
 {
-  "extends": "./.wxt/tsconfig.json",
   "compilerOptions": {
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "strict": true,
     "noUncheckedIndexedAccess": false,
     "jsx": "react-jsx",
     "resolveJsonModule": true,
-    "moduleResolution": "bundler",
     "esModuleInterop": true,
     "isolatedModules": true,
+    "allowImportingTsExtensions": true,
     "skipLibCheck": true,
-    "noEmit": true
-  }
+    "noEmit": true,
+    "paths": {
+      "@spec/*": ["../spec/*"],
+      "@/*": ["./src/*"],
+      "~/*": ["./src/*"]
+    }
+  },
+  "include": [
+    "src/**/*",
+    ".wxt/wxt.d.ts",
+    ".wxt/types/**/*.d.ts",
+    "wxt.config.ts",
+    "vite.preview.config.ts"
+  ],
+  "exclude": [".output", "node_modules"]
 }

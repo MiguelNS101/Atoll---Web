@@ -4,6 +4,7 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "predev": "node -e \"const fs=require('node:fs'),cp=require('node:child_process');if(!fs.existsSync('extension/node_modules/dexie'))cp.execSync('npm --prefix extension install --no-audit --no-fund',{stdio:'inherit'});\"",
     "dev": "npm --prefix extension run dev:preview",
     "build": "vite build",
     "preview": "vite preview",

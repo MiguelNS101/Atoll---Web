@@ -58,9 +58,6 @@ export function useIslandsWithTabs(db: AtollDatabase = atollDb): IslandWithTabs[
         if (a.isPinned !== b.isPinned) {
           return a.isPinned ? -1 : 1;
         }
-        if (a.status !== b.status) {
-          return a.status === 'active' ? -1 : 1;
-        }
         if (a.sortOrder !== b.sortOrder) {
           return a.sortOrder - b.sortOrder;
         }
